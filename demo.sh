@@ -41,8 +41,12 @@ trap 'rm -f "$probe"' EXIT
 
 # Whether dsk has read the disk once and has seen the latest changes in this folder.
 caught_up() { dsk --json ls . 2>/dev/null | grep -q '"catching_up":false'; }
-# find, du and then the dsk command given. -i because find and du fail on folders they may not read.
-race() { hyperfine -N -i "${unit[@]}" --runs "$runs" -n "find" "find -x . -type f -size +100M" -n "du" "du -shx ." "$@"; }
+# find, du and then the dsk command given. On the whole disk, find and du report an error at the end because
+# macOS keeps some system folders from them. That's expected, so `|| :` ignores it.
+race() {
+  hyperfine -N "${unit[@]}" --runs "$runs" -n "find" "sh -c 'find -x . -type f -size +100M || :'" \
+    -n "du" "sh -c 'du -shx . || :'" "$@"
+}
 title() { printf '\n\033[1m%s\033[0m\n\n' "$*"; }
 
 for wait in $(seq 1 90); do
@@ -73,7 +77,7 @@ for mode in $modes; do
       ;;
     write)
       title "Right after writing a file"
-      race --prepare "dd if=/dev/urandom of=$probe bs=1m count=1" -n "dsk" "dsk ls ."
+      race --warmup "$warmup" --prepare "dd if=/dev/urandom of=$probe bs=1m count=1" -n "dsk" "dsk ls ."
       ;;
   esac
 done

@@ -158,13 +158,13 @@ On an M4 Max, for a project with 125,000 files:
 
 | Command                                  |   Time |
 | ---------------------------------------- | -----: |
-| `find -size +100M`                       | 950 ms |
-| `du -sh`                                 | 650 ms |
-| `dsk --no-index ls`, straight from disk  | 310 ms |
-| **`dsk`, just after a file was written** |  14 ms |
-| **`dsk`**                                |   7 ms |
+| `find -size +100M`                       | 620 ms |
+| `du -sh`                                 | 430 ms |
+| `dsk --no-index ls`, straight from disk  | 240 ms |
+| **`dsk`, just after a file was written** |  18 ms |
+| **`dsk`**                                |  11 ms |
 
-The gap grows with the folder. With 3.3 million files, `du` took 78 seconds and `dsk` took 12 milliseconds.
+The gap grows with the folder. On a whole disk with 9.4 million files, `du` took 3.3 minutes and `dsk` took 11 milliseconds.
 
 To race them yourself with [hyperfine](https://github.com/sharkdp/hyperfine), run [`demo.sh`](demo.sh):
 
