@@ -10,7 +10,7 @@
 //! count the group exactly once. Likewise, a group's bytes come back only to a
 //! folder holding all its members, so they are credited at their common ancestor.
 
-use crate::index::{Index, NONE, NodeId, Own, Shared};
+use crate::index::{CloneGroup, Index, NONE, NodeId, Own, Shared};
 
 const THREADS: usize = 8;
 
@@ -22,6 +22,8 @@ pub struct Accounts {
     pub on_disk: Vec<u64>,
     pub frees: Vec<u64>,
     pub files: Vec<u64>,
+    /// Cached depth-first positions for `parent`; cleared when directory topology changes.
+    pub dfs_pos: Vec<u32>,
     /// Root total of bytes that may be counted twice (see `Own::overlap`).
     pub overlap: u64,
 }
@@ -34,6 +36,7 @@ fn sum_up(parent: &[NodeId], values: &mut [u64]) {
 }
 
 /// Works because a parent's id is always smaller than its children's.
+#[inline]
 fn common_ancestor(parent: &[NodeId], mut a: NodeId, mut b: NodeId) -> NodeId {
     while a != b {
         if a > b {
@@ -69,9 +72,51 @@ struct Charges {
     freed: Vec<(NodeId, u32)>,
 }
 
-fn charge(members: &[Shared], parent: &[NodeId], position: &[u32]) -> Charges {
+fn charge_clones(
+    groups: &[CloneGroup],
+    clone_dirs: &[NodeId],
+    parent: &[NodeId],
+    position: &[u32],
+) -> Charges {
     let mut out = Charges { links: Vec::new(), duplicate: Vec::new(), freed: Vec::new() };
     let mut dirs: Vec<NodeId> = Vec::new();
+    for g in groups {
+        let start = g.start as usize;
+        let ds = &clone_dirs[start..start + g.len as usize];
+        let sectors = g.sectors;
+        match ds.len() {
+            0 => continue,
+            1 => {
+                if g.refcnt <= 1 {
+                    out.freed.push((ds[0], sectors));
+                }
+            }
+            2 => {
+                let top = common_ancestor(parent, ds[0], ds[1]);
+                out.duplicate.push((top, sectors));
+                if g.refcnt <= 2 {
+                    out.freed.push((top, sectors));
+                }
+            }
+            _ => {
+                dirs.clear();
+                dirs.extend_from_slice(ds);
+                dirs.sort_unstable_by_key(|d| position[*d as usize]);
+                out.duplicate.extend(dirs.windows(2).map(|w| (common_ancestor(parent, w[0], w[1]), sectors)));
+                if ds.len() as u32 >= g.refcnt {
+                    let top = common_ancestor(parent, dirs[0], dirs[dirs.len() - 1]);
+                    out.freed.push((top, sectors));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn charge_linked(members: &[Shared], parent: &[NodeId], position: &[u32]) -> Charges {
+    let mut out = Charges { links: Vec::new(), duplicate: Vec::new(), freed: Vec::new() };
+    let mut dirs: Vec<NodeId> = Vec::new();
+    let mut at: Vec<NodeId> = Vec::new();
     for group in members.chunk_by(|a, b| a.clone == b.clone) {
         let sectors = group.iter().map(|s| s.sectors).min().unwrap_or(0);
         dirs.clear();
@@ -85,7 +130,8 @@ fn charge(members: &[Shared], parent: &[NodeId], position: &[u32]) -> Charges {
             inodes += 1;
             all_links_here &= links.len() as u32 >= links[0].nlink;
             if links.len() > 1 {
-                let mut at: Vec<NodeId> = links.iter().map(|s| s.dir).collect();
+                at.clear();
+                at.extend(links.iter().map(|s| s.dir));
                 at.sort_unstable_by_key(|d| position[*d as usize]);
                 out.links.extend(at.windows(2).map(|w| (common_ancestor(parent, w[0], w[1]), links[0].sectors)));
             }
@@ -110,45 +156,126 @@ fn split(mut members: &[Shared], parts: usize) -> Vec<&[Shared]> {
         out.push(head);
         members = tail;
     }
-    out.push(members);
+    if !members.is_empty() {
+        out.push(members);
+    }
     out
 }
 
 impl Accounts {
-    /// `index.shared` must be settled.
-    pub fn compute(index: &Index) -> Accounts {
+    /// Recomputes all totals in place, reusing existing allocations and cached
+    /// `dfs_pos` when the directory tree shape has not changed.
+    pub fn recompute(&mut self, index: &Index) {
         let parent = &index.parent[..];
-        let column = |f: fn(&Own) -> u64| index.own.iter().map(f).collect::<Vec<u64>>();
-        let mut logical = column(|o| o.logical);
-        let mut du = column(|o| o.alloc);
-        let mut frees = column(|o| o.exclusive);
-        let mut files = column(|o| u64::from(o.files));
-        let mut on_disk = du.clone();
+        let n = parent.len();
+        let has_shared = !index.clone_groups.is_empty() || !index.linked.is_empty();
+        let need_dfs = has_shared && self.dfs_pos.len() != n;
 
-        let position = depth_first(parent);
-        let charges: Vec<Charges> = std::thread::scope(|s| {
-            let position = &position[..];
-            let workers: Vec<_> = split(&index.shared, THREADS)
-                .into_iter()
-                .map(|part| s.spawn(move || charge(part, parent, position)))
-                .collect();
-            workers.into_iter().filter_map(|w| w.join().ok()).collect()
+        let mut logical = std::mem::take(&mut self.logical);
+        let mut du = std::mem::take(&mut self.du);
+        let mut on_disk = std::mem::take(&mut self.on_disk);
+        let mut frees = std::mem::take(&mut self.frees);
+        let mut files = std::mem::take(&mut self.files);
+        let mut dfs_pos = std::mem::take(&mut self.dfs_pos);
+
+        let copy_u64 = |dst: &mut Vec<u64>, src: &[u64]| {
+            if dst.len() == src.len() {
+                dst.copy_from_slice(src);
+            } else {
+                dst.clear();
+                dst.extend_from_slice(src);
+            }
+        };
+
+        // Overlap `depth_first` (if needed) with copying the five columns into place.
+        let overlap = std::thread::scope(|s| {
+            let pos_h = need_dfs.then(|| {
+                s.spawn(|| {
+                    dfs_pos = depth_first(parent);
+                })
+            });
+            let c1 = s.spawn(|| {
+                copy_u64(&mut logical, &index.own_logical);
+                copy_u64(&mut du, &index.own_alloc);
+            });
+            let c2 = s.spawn(|| {
+                copy_u64(&mut on_disk, &index.own_alloc);
+                files.resize(n, 0);
+                for (d, &f) in files.iter_mut().zip(&index.own_files) {
+                    *d = u64::from(f);
+                }
+            });
+            copy_u64(&mut frees, &index.own_alloc);
+            let mut overlap = 0u64;
+            for (&id, so) in &index.shared_own {
+                frees[id as usize] = so.exclusive;
+                overlap += so.overlap;
+            }
+            if let Some(h) = pos_h {
+                let _ = h.join();
+            }
+            let _ = (c1.join(), c2.join());
+            overlap
         });
-        for c in charges {
-            for (dir, sectors) in c.links {
-                du[dir as usize] = du[dir as usize].wrapping_sub(u64::from(sectors) * 512);
-            }
-            for (dir, sectors) in c.duplicate {
-                on_disk[dir as usize] = on_disk[dir as usize].wrapping_sub(u64::from(sectors) * 512);
-            }
-            for (dir, sectors) in c.freed {
-                frees[dir as usize] += u64::from(sectors) * 512;
+
+        if has_shared {
+            let charges: Vec<Charges> = std::thread::scope(|s| {
+                let position = &dfs_pos[..];
+                let mut workers = Vec::with_capacity(THREADS + 2);
+
+                if !index.clone_groups.is_empty() {
+                    let total = index.clone_groups.len();
+                    let chunk = total.div_ceil(THREADS).max(1);
+                    for groups in index.clone_groups.chunks(chunk) {
+                        let clone_dirs = &index.clone_dirs[..];
+                        workers.push(s.spawn(move || charge_clones(groups, clone_dirs, parent, position)));
+                    }
+                }
+                if !index.linked.is_empty() {
+                    let parts = if index.linked.len() > 8192 { 2 } else { 1 };
+                    for part in split(&index.linked, parts) {
+                        workers.push(s.spawn(move || charge_linked(part, parent, position)));
+                    }
+                }
+                workers.into_iter().filter_map(|w| w.join().ok()).collect()
+            });
+            for c in charges {
+                for (dir, sectors) in c.links {
+                    du[dir as usize] = du[dir as usize].wrapping_sub(u64::from(sectors) * 512);
+                }
+                for (dir, sectors) in c.duplicate {
+                    on_disk[dir as usize] = on_disk[dir as usize].wrapping_sub(u64::from(sectors) * 512);
+                }
+                for (dir, sectors) in c.freed {
+                    frees[dir as usize] += u64::from(sectors) * 512;
+                }
             }
         }
-        for column in [&mut logical, &mut du, &mut on_disk, &mut frees, &mut files] {
-            sum_up(parent, column);
+
+        if n > 16_384 {
+            std::thread::scope(|s| {
+                s.spawn(|| sum_up(parent, &mut logical));
+                s.spawn(|| sum_up(parent, &mut du));
+                s.spawn(|| sum_up(parent, &mut on_disk));
+                s.spawn(|| sum_up(parent, &mut frees));
+                sum_up(parent, &mut files);
+            });
+        } else {
+            for column in [&mut logical, &mut du, &mut on_disk, &mut frees, &mut files] {
+                sum_up(parent, column);
+            }
         }
-        Accounts { logical, du, on_disk, frees, files, overlap: index.own.iter().map(|o| o.overlap).sum() }
+        self.logical = logical;
+        self.du = du;
+        self.on_disk = on_disk;
+        self.frees = frees;
+        self.files = files;
+        self.dfs_pos = dfs_pos;
+        self.overlap = overlap;
+    }
+
+    pub fn invalidate_topology(&mut self) {
+        self.dfs_pos.clear();
     }
 
     fn columns(&mut self) -> [&mut Vec<u64>; 5] {

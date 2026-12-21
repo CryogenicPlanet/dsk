@@ -214,6 +214,7 @@ impl Engine {
             Some((index, id)) if Some(id) == journal => {
                 self.watch(index.event_id)?;
                 self.go_live(index);
+                sys::release_memory();
             }
             other => {
                 self.scan_everything(other.map(|(i, _)| i.history).unwrap_or_default())?;
@@ -291,7 +292,7 @@ impl Engine {
         let mut index = Index::from_scan(records, since, sys::now());
         index.history = history;
         index.settle_shared();
-        index.shared.shrink_to_fit();
+        index.shrink_shared();
         eprintln!("scanned {} directories in {:.1}s", index.len(), started.elapsed().as_secs_f64());
         self.go_live(index);
         if let Some(live) = lock(&self.live).as_mut() {
@@ -474,7 +475,7 @@ impl Engine {
                 }
                 continue;
             }
-            let crowded = live.index.own[id as usize].files as usize + live.index.children(id).take(CROWDED).count() > CROWDED;
+            let crowded = live.index.own_files[id as usize] as usize + live.index.children(id).take(CROWDED).count() > CROWDED;
             if crowded {
                 let recent = live.crowded_read_at.get(&id).is_some_and(|at| at.elapsed() < CROWDED_EVERY);
                 if recent && pace_crowded && !todo.contains(&id) {
@@ -515,9 +516,9 @@ impl Engine {
                 live.recheck.remove(&live.index.path(id)[..]);
             }
             let links = hardlinks(&listing);
-            let print = live.index.shared_print[id as usize];
+            let print = live.index.shared_print(id);
             let new_dirs = live.index.update(id, listing, now);
-            if live.index.shared_print[id as usize] != print {
+            if live.index.shared_print(id) != print {
                 again.extend(self.first_homes(live, links).into_iter().filter(|home| *home != id));
             }
             for dir in new_dirs {
@@ -805,7 +806,7 @@ impl<'a> View<'a> {
         List {
             total: self.row(id),
             rows: nodes.into_iter().map(|n| self.row(n)).collect(),
-            loose: self.index.own[id as usize].alloc,
+            loose: self.index.own_alloc[id as usize],
             catching_up: false,
         }
     }
