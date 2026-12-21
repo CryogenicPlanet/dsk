@@ -164,7 +164,8 @@ On an M4 Max, for a project with 125,000 files:
 | **`dsk`, just after a file was written** |  18 ms |
 | **`dsk`**                                |  11 ms |
 
-The gap grows with the folder. On a whole disk with 9.4 million files, `du` took 3.3 minutes and `dsk` took 11 milliseconds.
+The gap grows with the folder. On a whole disk with 9.4 million files, `du` took 3.2 minutes and `dsk` took
+45 milliseconds. The [full benchmark](#full-benchmark) is at the bottom.
 
 To race them yourself with [hyperfine](https://github.com/sharkdp/hyperfine), run [`demo.sh`](demo.sh):
 
@@ -251,5 +252,73 @@ DSK_TRACE=1 dsk daemon    # logs where each answer's time goes
 ```
 
 `DSK_HOME` moves the index and socket somewhere else, so a development build can run beside the installed one.
+
+## Full benchmark
+
+<details>
+<summary>A whole disk with 9.4 million files, and how much data dsk keeps</summary>
+
+This is `PURGE=1 ./demo.sh` on an M4 Max with 48 GB of memory and macOS 26.7.1. Each command ran once.
+
+| Whole disk                                | `find -size +100M` | `du -sh` |        `dsk` | `dsk` against `du` |
+| ----------------------------------------- | -----------------: | -------: | -----------: | -----------------: |
+| Cold: no index, straight from disk        |            230.8 s |  193.2 s |   **41.2 s** |        4.7x faster |
+| Warm: from the index                      |            225.7 s |  192.0 s |  **0.045 s** | about 4,300x faster |
+| Right after writing a file                |            219.8 s |  188.3 s |  **0.027 s** | about 6,900x faster |
+
+For the cold race, macOS's file cache was cleared before each command. The other two show how `dsk` normally works: its
+background process keeps the index current, while `find` and `du` read the whole disk every time.
+
+For those 9.4 million files in 1.17 million folders, `dsk` keeps:
+
+| What                                      |         Size |
+| ----------------------------------------- | -----------: |
+| The index, compressed on disk             |        45 MB |
+| What each agent session added             |         1 MB |
+| Memory, while the background process runs | about 220 MB |
+
+That's about 5 bytes per file. `dsk` stores totals for each folder, and details only for the files that need them, such as
+big ones and ones that share space with a copy. It stores names and sizes, never what's in your files, and all of it stays
+on your Mac in `~/Library/Application Support/dsk`.
+
+<details>
+<summary>Raw output</summary>
+
+```text
+Whole disk: 9,410,374 files
+
+Cold: no index, straight from disk
+
+Benchmark 1: find (1 run)
+  Wall Time  230.759 s
+Benchmark 2: du (1 run)
+  Wall Time  193.175 s            -16.3%
+Benchmark 3: dsk (1 run)
+  Wall Time   41.242 s            -82.1%  (5.6x faster)
+
+Warm: from the index
+
+Benchmark 1: find (1 run)
+  Wall Time  225.691 s
+Benchmark 2: du (1 run)
+  Wall Time  192.044 s            -14.9%
+Benchmark 3: dsk (1 run)
+  Wall Time    0.045 s           -100.0%  (4996.1x faster)
+
+Right after writing a file
+
+Benchmark 1: find (1 run)
+  Wall Time  219.813 s
+Benchmark 2: du (1 run)
+  Wall Time  188.302 s            -14.3%
+Benchmark 3: dsk (1 run)
+  Wall Time    0.027 s           -100.0%  (7998.8x faster)
+```
+
+`hyperfine` compares each command with the first one, `find`.
+
+</details>
+
+</details>
 
 MIT licensed.
