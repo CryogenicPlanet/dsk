@@ -12,6 +12,10 @@ pub enum Error {
     Watch,
     #[error("saved index is unusable: {0}")]
     BadIndex(&'static str),
+    #[error("no agent session {0} is recorded; `dsk agents` lists them")]
+    NoSession(String),
+    #[error("{0}")]
+    Usage(String),
     #[error("daemon: {0}")]
     Daemon(String),
     #[error("bad message: {0}")]

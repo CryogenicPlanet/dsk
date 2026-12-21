@@ -3,7 +3,7 @@
 use crate::client;
 use crate::daemon::VOLUME;
 use crate::error::{Context, Error, Result};
-use crate::proto::{Branch, Files, Grow, List, Request, Response, Status, Tree};
+use crate::proto::{Agents, Branch, Files, Grow, List, Place, Request, Response, Session, Status, Tree};
 use crate::sys;
 use serde::Serialize;
 use std::io::IsTerminal;
@@ -53,7 +53,7 @@ fn age(secs: i64) -> String {
     }
 }
 
-fn nice(path: &str) -> String {
+pub fn nice(path: &str) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     match path.strip_prefix(&home) {
         Some("") if !home.is_empty() => "~".into(),
@@ -137,6 +137,47 @@ pub fn files(f: &Files) {
         let claims = dim(&format!("{:>9}", size(r.logical)));
         println!("{:>9}  {claims}  {:>8}  {}{}", size(r.alloc), age(now - r.mtime), nice(&r.path), dim(tag));
     }
+}
+
+fn places(title: &str, total: u64, places: &[Place]) {
+    if total == 0 {
+        return;
+    }
+    println!("\n{:>9}  {}", size(total), title);
+    for p in places {
+        println!("{}", dim(&format!("{:>9}  {}", size(p.bytes), nice(&p.path))));
+    }
+}
+
+pub fn session(s: &Session) {
+    let now = sys::now();
+    println!("{} added by {} session {} and still there", bold(&size(s.holds)), s.agent, s.id);
+    println!("{}", dim(&format!("in {}, started {} ago, last active {} ago", nice(&s.cwd), age(now - s.started), age(now - s.seen))));
+    places("in its own scratch folder", s.certain, &s.certain_places);
+    places("in its project or folders its commands named: likely its own", s.likely, &s.likely_places);
+    places("elsewhere while it ran commands: perhaps someone else's, so check first", s.unsure, &s.unsure_places);
+    let gone = s.added.saturating_sub(s.holds);
+    if gone + s.freed > 0 {
+        println!("\nit also cleaned up {} of its own and {} it had not added", size(gone), size(s.freed));
+    }
+}
+
+pub fn agents(a: Agents, limit: usize) {
+    let now = sys::now();
+    let mut all = a.sessions;
+    if all.is_empty() {
+        println!("no agent sessions recorded yet; `dsk setup` adds the Claude Code hooks");
+        return;
+    }
+    all.sort_by_key(|s| std::cmp::Reverse((s.holds, s.unsure)));
+    println!("{}", dim(&format!("{:>9}  {:>9}  {:>7}  {:<8}  FOLDER", "HOLDS", "UNSURE", "ACTIVE", "SESSION")));
+    for s in all.iter().take(limit) {
+        let active = if s.running { "now".into() } else { age(now - s.seen) };
+        let id: String = s.id.chars().take(8).collect();
+        println!("{:>9}  {}  {active:>7}  {id:<8}  {}", size(s.holds), dim(&format!("{:>9}", size(s.unsure))), nice(&s.cwd));
+    }
+    let holds = all.iter().map(|s| s.holds).sum();
+    println!("{} held by {} sessions; `dsk session <id>` shows where", bold(&size(holds)), all.len());
 }
 
 pub fn status(s: &Status) {

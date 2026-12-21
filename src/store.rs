@@ -3,6 +3,7 @@
 use crate::error::{Context, Error, Result};
 use crate::history::History;
 use crate::index::{Big, Index, NodeId};
+use crate::ledger::Ledger;
 use crate::scan::Measured;
 use bytemuck::Pod;
 use std::fs::File;
@@ -60,6 +61,21 @@ pub fn save(index: &mut Index, journal: JournalId, path: &Path) -> Result<()> {
     buffered.flush().context(what())?;
     drop(buffered);
     std::fs::rename(&tmp, path).context(what())
+}
+
+pub fn save_sessions(ledger: &Ledger, path: &Path) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    let what = || format!("saving {}", path.display());
+    std::fs::write(&tmp, serde_json::to_vec(ledger)?).context(what())?;
+    std::fs::rename(&tmp, path).context(what())
+}
+
+pub fn load_sessions(path: &Path) -> Result<Ledger> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ledger::default()),
+        Err(e) => Err(e).context(format!("opening {}", path.display())),
+    }
 }
 
 fn write(index: &Index, journal: JournalId, out: &mut impl Write) -> std::io::Result<()> {

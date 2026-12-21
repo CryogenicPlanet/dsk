@@ -1,5 +1,6 @@
 //! Where space appeared and disappeared, in time buckets.
 
+use crate::ledger::Change;
 use rustc_hash::FxHashMap;
 
 const MINUTE: i64 = 60;
@@ -12,6 +13,8 @@ pub struct History {
     pub changes: FxHashMap<(i64, Box<[u8]>), i64>,
     /// Free bytes in the container over time, oldest first.
     pub free: Vec<(i64, u64)>,
+    /// Changes not yet credited to agent sessions. Never saved.
+    pub uncredited: Vec<Change>,
 }
 
 /// Coarser buckets with age: 5 minutes for 2 days, hourly for 30, then daily.
@@ -25,7 +28,9 @@ fn bucket(at: i64, now: i64) -> i64 {
 }
 
 impl History {
-    pub fn record(&mut self, path: &[u8], bytes: i64, now: i64) {
+    /// `tree`: a whole folder came or went, not files directly inside it.
+    pub fn record(&mut self, path: &[u8], bytes: i64, tree: bool, now: i64) {
+        self.uncredited.push(Change { path: String::from_utf8_lossy(path).into_owned(), bytes, tree });
         *self.changes.entry((bucket(now, now), path.into())).or_default() += bytes;
     }
 

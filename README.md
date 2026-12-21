@@ -53,6 +53,36 @@ changed.
 Sizes are human readable. For exact bytes, add `--json`. To read a folder straight from disk without the
 background process, add `--no-index`.
 
+## See what each agent added
+
+Coding agents fill disks with builds, worktrees, and scratch files. `dsk` can keep track of which session added
+what, so they can clean up after themselves:
+
+```sh
+dsk setup                 # adds hooks to Claude Code's settings (--remove takes them out)
+dsk agents                # every session, by the space it still holds
+dsk session <id>          # where that space is; an agent can leave out the id
+```
+
+After a command, the agent gets a short note once its session has added another 500 MB, or a tenth of what it
+already holds if that's more. With less than 5% of the disk free, every 100 MB counts:
+
+> dsk: this session's commands added about 2.1 GB of disk space since the last note, mostly 1.9 GB in
+> ~/code/app/target. It now holds 6.4 GB, and 103 GB is free. Delete what you created and no longer need;
+> `dsk session` lists it.
+
+macOS doesn't say which program changed a folder, so `dsk` works it out and tells you how sure it is:
+
+| Counted as | Where the space appeared                                                        |
+| ---------- | ------------------------------------------------------------------------------- |
+| Its own    | In the session's own scratch folder.                                            |
+| Likely     | In its project, or in a folder one of its commands named.                       |
+| Unsure     | Anywhere else while it ran a command, or in a folder that two sessions share.   |
+
+Unsure space isn't part of a session's total. Only Claude Code is supported so far. If another tool writes to a
+session's project, `dsk` can't tell them apart. The hooks add about 15 milliseconds to each command, and the
+records stay on your Mac for 30 days.
+
 ## What the columns mean
 
 | Column  | Meaning                                                                    |
@@ -108,6 +138,7 @@ uses about 300 MB of memory for 9 million files. Nothing leaves your Mac.
 ## Uninstall
 
 ```sh
+dsk setup --remove
 dsk stop
 rm ~/.local/bin/dsk
 rm -r ~/Library/Application\ Support/dsk

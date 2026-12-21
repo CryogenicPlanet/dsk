@@ -4,7 +4,9 @@ mod daemon;
 mod error;
 mod events;
 mod history;
+mod hook;
 mod index;
+mod ledger;
 mod proto;
 mod render;
 mod scan;
@@ -71,6 +73,28 @@ enum Command {
         path: PathBuf,
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
+    },
+    /// What an agent session added to the disk and has not cleaned up
+    Session {
+        /// Session id or the start of it; inside Claude Code, the current one
+        id: Option<String>,
+    },
+    /// Every agent session, by how much space it still holds
+    Agents {
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Track Claude Code sessions, by adding hooks to its settings
+    Setup {
+        /// Take the hooks out again
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Called by agent hooks
+    #[command(hide = true)]
+    Hook {
+        #[arg(value_parser = ["claude"])]
+        agent: String,
     },
     /// Where every byte of the disk is, including what no file scan can see
     Why,
@@ -146,9 +170,18 @@ fn run(cli: Cli) -> Result<()> {
             None => Request::List { path, limit, spread },
         })
     };
+    let shown = if let Some(Command::Agents { limit }) = &cli.command { *limit } else { usize::MAX };
     let response = match (cli.command, &cli.path) {
         (Some(Command::Daemon), _) => return daemon::run(),
         (Some(Command::Stop), _) => return client::stop(),
+        (Some(Command::Hook { .. }), _) => return hook::run(),
+        (Some(Command::Setup { remove }), _) => return hook::setup(!remove),
+        (Some(Command::Session { id }), _) => {
+            let id = id.or_else(|| std::env::var("CLAUDE_CODE_SESSION_ID").ok());
+            let id = id.ok_or_else(|| error::Error::Usage("which session? `dsk agents` lists them".into()))?;
+            ask(Request::Session { id })
+        }
+        (Some(Command::Agents { .. }), _) => ask(Request::Agents),
         (Some(Command::Why), _) => return render::why(cli.json),
         (None, None) if cli.tree.is_none() => return render::overview(cli.json),
         (None, None) => look(Path::new("/"), 20, false),
@@ -172,7 +205,9 @@ fn run(cli: Cli) -> Result<()> {
         Response::Grow(g) => render::grow(&g),
         Response::Files(f) => render::files(&f),
         Response::Status(s) => render::status(&s),
-        Response::Ok => println!("ok"),
+        Response::Session(s) => render::session(&s),
+        Response::Agents(a) => render::agents(a, shown),
+        Response::Ok | Response::Note(_) => println!("ok"),
         Response::Busy { .. } | Response::Error { .. } => {}
     }
     Ok(())

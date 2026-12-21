@@ -5,7 +5,8 @@ use crate::error::{Context, Error, Result};
 use crate::events::{self, Inbox, Watcher};
 use crate::history::History;
 use crate::index::{Index, Lookup, NONE, NodeId, ROOT, UNREADABLE};
-use crate::proto::{Branch, Change, FileRow, Files, Grow, List, Phase, Request, Response, Row, Status, Tree};
+use crate::ledger::{self, Ledger};
+use crate::proto::{Agents, Branch, Change, FileRow, Files, Grow, List, Note, Phase, Place, Request, Response, Row, Session, Status, Tree};
 use crate::scan::{self, Listing, Progress, Root};
 use crate::spread::spread;
 use crate::store::{self, JournalId};
@@ -25,6 +26,7 @@ pub const VOLUME: &str = "/System/Volumes/Data";
 
 const SETTLE: Duration = Duration::from_secs(1);
 const SAVE_EVERY: Duration = Duration::from_secs(6 * 3600);
+const SAVE_SESSIONS_EVERY: Duration = Duration::from_secs(30);
 const POLL_BIG_FILES_EVERY: Duration = Duration::from_secs(30);
 const DROP_TOTALS_AFTER: Duration = Duration::from_secs(120);
 /// Re-reading a directory this large on every event would burn CPU.
@@ -53,6 +55,9 @@ impl Paths {
     pub fn index(&self) -> PathBuf {
         self.dir.join("index.lz4")
     }
+    pub fn sessions(&self) -> PathBuf {
+        self.dir.join("sessions.json")
+    }
     pub fn markers(&self) -> PathBuf {
         self.dir.join("markers")
     }
@@ -78,6 +83,8 @@ struct Live {
     /// whose own, older reading must then be thrown away.
     overtaken: FxHashSet<NodeId>,
     last_question: Instant,
+    /// Whether every change from before the daemon started has been read.
+    replayed: bool,
 }
 
 struct Engine {
@@ -87,6 +94,8 @@ struct Engine {
     paths: Paths,
     started_at: i64,
     live: Mutex<Option<Live>>,
+    /// Locked after `live` when both are needed.
+    ledger: Mutex<Ledger>,
     inbox: Arc<Inbox>,
     watcher: Mutex<Option<Watcher>>,
     progress: Mutex<Arc<Progress>>,
@@ -143,6 +152,10 @@ pub fn run() -> Result<()> {
     std::fs::set_permissions(&socket, restrict).context("restricting the socket")?;
 
     let dev = sys::lstat(&volume).context("reading the volume")?.dev;
+    let ledger = store::load_sessions(&paths.sessions()).unwrap_or_else(|e| {
+        eprintln!("ignoring the saved sessions: {e}");
+        Ledger::default()
+    });
     let engine = Arc::new(Engine {
         inodes: sys::InodePaths::of_volume(&volume).context("reading the volume")?,
         volume,
@@ -150,6 +163,7 @@ pub fn run() -> Result<()> {
         paths,
         started_at: sys::now(),
         live: Mutex::new(None),
+        ledger: Mutex::new(ledger),
         inbox: Arc::default(),
         watcher: Mutex::new(None),
         progress: Mutex::default(),
@@ -223,6 +237,7 @@ impl Engine {
         }
         sys::run_in_background();
         let mut saved_at = Instant::now();
+        let mut sessions_saved_at = Instant::now();
         while !self.stopping() {
             self.inbox.wait(SETTLE);
             std::thread::sleep(SETTLE / 2);
@@ -242,6 +257,10 @@ impl Engine {
                 continue;
             }
             self.tick();
+            if sessions_saved_at.elapsed() >= SAVE_SESSIONS_EVERY {
+                self.save_sessions();
+                sessions_saved_at = Instant::now();
+            }
             if saved_at.elapsed() >= SAVE_EVERY {
                 self.save(journal);
                 saved_at = Instant::now();
@@ -267,6 +286,7 @@ impl Engine {
             in_flight: Vec::new(),
             overtaken: FxHashSet::default(),
             last_question: now,
+            replayed: false,
         });
     }
 
@@ -313,7 +333,28 @@ impl Engine {
         Path::new(std::ffi::OsStr::from_bytes(&self.volume)).to_path_buf()
     }
 
+    fn save_sessions(&self) {
+        let mut ledger = lock(&self.ledger);
+        ledger.forget_old(sys::now());
+        if std::mem::take(&mut ledger.unsaved)
+            && let Err(e) = store::save_sessions(&ledger, &self.paths.sessions())
+        {
+            eprintln!("{e}");
+        }
+    }
+
+    /// Credits what was just found to the agent sessions behind it.
+    fn credit(&self, live: &mut Live) {
+        let changes = std::mem::take(&mut live.index.history.uncredited);
+        if !changes.is_empty() {
+            let mut ledger = lock(&self.ledger);
+            let changes = changes.into_iter().flat_map(|c| split_new_tree(&live.index, &ledger, c)).collect();
+            ledger.apply(changes, !live.replayed, sys::now());
+        }
+    }
+
     fn save(&self, journal: Option<JournalId>) {
+        self.save_sessions();
         let mut guard = lock(&self.live);
         let (Some(live), Some(journal)) = (guard.as_mut(), journal) else { return };
         live.index.history.prune(sys::now());
@@ -330,6 +371,7 @@ impl Engine {
     /// the lock, so a slow one never delays a question.
     fn tick(&self) {
         let event_id;
+        let history_done;
         let mut todo;
         {
             let mut guard = lock(&self.live);
@@ -345,6 +387,7 @@ impl Engine {
             let mut dirs = {
                 let mut inbox = self.inbox.lock();
                 event_id = inbox.last_id;
+                history_done = inbox.history_done;
                 std::mem::take(&mut inbox.dirs)
             };
             let now = Instant::now();
@@ -370,6 +413,7 @@ impl Engine {
                 let Some(live) = guard.as_mut() else { return };
                 let current = todo.into_iter().zip(targets).zip(listings).filter(|((id, _), _)| !live.overtaken.contains(id)).collect();
                 let (roots, again) = self.apply(live, current);
+                self.credit(live);
                 live.in_flight.extend(roots.iter().map(|r| self.relative_bytes(&r.path).into()));
                 (roots, again)
             };
@@ -378,6 +422,7 @@ impl Engine {
                 if let Some(live) = lock(&self.live).as_mut() {
                     let links = scanned.records.iter().flat_map(|r| hardlinks(&r.listing)).collect();
                     live.add(scanned);
+                    self.credit(live);
                     again.extend(self.first_homes(live, links));
                 }
             }
@@ -386,6 +431,7 @@ impl Engine {
         }
         if let Some(live) = lock(&self.live).as_mut() {
             live.in_flight.clear();
+            live.replayed |= history_done;
             live.index.event_id = live.index.event_id.max(event_id);
         }
     }
@@ -432,6 +478,7 @@ impl Engine {
             again.retain(|id| done.insert(*id));
             todo = again;
         }
+        self.credit(live);
         trace(&format!("  refresh {n} dirs"), t);
     }
 
@@ -559,6 +606,20 @@ impl Engine {
                 self.inbox.wake();
                 return Ok(Response::Ok);
             }
+            // Before the marker wait: these come before every command.
+            Request::Seen { who } => {
+                lock(&self.ledger).seen(&who, sys::now());
+                return Ok(Response::Ok);
+            }
+            Request::Begin { who, action, targets } => {
+                lock(&self.ledger).begin(&who, &action, targets, sys::now());
+                return Ok(Response::Ok);
+            }
+            Request::Idle { session, background } => {
+                lock(&self.ledger).idle(&session, background, sys::now());
+                return Ok(Response::Ok);
+            }
+            Request::End { session, action } => return Ok(self.end(&session, &action)),
             _ => {}
         }
         // Outside the index lock: the callback only needs the inbox.
@@ -592,8 +653,30 @@ impl Engine {
             }
             Request::Grow { path, seconds, limit } => Response::Grow(self.grow(live, &path, seconds, limit, catching_up)?),
             Request::Files { path, limit } => Response::Files(self.files(live, &path, limit)?),
-            Request::Rescan | Request::Stop => Response::Ok,
+            Request::Session { id } => {
+                let ledger = lock(&self.ledger);
+                let (id, s) = ledger.find(&id).ok_or_else(|| Error::NoSession(id.clone()))?;
+                Response::Session(session(id, s))
+            }
+            Request::Agents => Response::Agents(Agents { sessions: lock(&self.ledger).all().map(|(id, s)| session(id, s)).collect() }),
+            Request::Rescan | Request::Stop | Request::Seen { .. } | Request::Begin { .. } | Request::End { .. } | Request::Idle { .. } => Response::Ok,
         })
+    }
+
+    /// A command ended: reads the folders it most likely changed, so the
+    /// growth is credited to it, and says so if the agent should hear about it.
+    fn end(&self, session: &str, action: &str) -> Response {
+        self.receive_all_changes();
+        if let Some(live) = lock(&self.live).as_mut() {
+            let scopes = lock(&self.ledger).get(session).map(|s| s.scopes(action)).unwrap_or_default();
+            scopes.iter().for_each(|scope| self.refresh(live, scope.as_bytes()));
+        }
+        let space = sys::space(&self.volume_path()).ok();
+        let scarce = space.as_ref().is_some_and(|s| s.free < s.total / 20);
+        match lock(&self.ledger).end(session, action, scarce, sys::now()) {
+            Some(n) => Response::Note(Note { added: n.added, places: places(n.places), holds: n.holds, free: space.map_or(0, |s| s.free) }),
+            None => Response::Ok,
+        }
     }
 
     /// Returns once every change made before now is in the inbox.
@@ -751,6 +834,51 @@ impl Engine {
             })
             .collect();
         Ok(Files { rows })
+    }
+}
+
+/// A new tree is recorded at its top. If a session's own folder lies inside,
+/// that part is credited separately.
+fn split_new_tree(index: &Index, ledger: &Ledger, whole: ledger::Change) -> Vec<ledger::Change> {
+    if !whole.tree || whole.bytes <= 0 {
+        return vec![whole];
+    }
+    let mut rest = whole.bytes;
+    let mut parts: Vec<ledger::Change> = Vec::new();
+    for path in ledger.claimed_inside(&whole.path) {
+        if let Lookup::Found(id) = index.lookup(path.as_bytes(), |_| None) {
+            let bytes = (index.fresh_below(id) as i64).min(rest);
+            rest -= bytes;
+            parts.push(ledger::Change { path, bytes, tree: true });
+        }
+    }
+    parts.push(ledger::Change { bytes: rest, ..whole });
+    parts.retain(|c| c.bytes > 0);
+    parts
+}
+
+fn places(found: Vec<(String, u64)>) -> Vec<Place> {
+    found.into_iter().map(|(path, bytes)| Place { path: format!("/{path}"), bytes }).collect()
+}
+
+fn session(id: &str, s: &ledger::Session) -> Session {
+    const PLACES: usize = 8;
+    Session {
+        id: id.into(),
+        agent: s.agent.clone(),
+        cwd: format!("/{}", s.cwd),
+        started: s.started,
+        seen: s.seen,
+        running: s.running(sys::now()),
+        holds: s.holds(),
+        certain: s.certain(),
+        certain_places: places(s.certain_places(PLACES)),
+        likely: s.holds() - s.certain(),
+        likely_places: places(s.likely_places(PLACES)),
+        unsure: s.unsure(),
+        unsure_places: places(s.unsure_places(PLACES)),
+        added: s.added,
+        freed: s.freed,
     }
 }
 

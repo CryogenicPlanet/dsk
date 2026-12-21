@@ -277,7 +277,7 @@ impl Index {
         let i = id as usize;
         let grew = listing.own.fresh as i64 - self.own[i].fresh as i64;
         if grew != 0 {
-            self.history.record(&self.path(id), grew, now);
+            self.history.record(&self.path(id), grew, false, now);
         }
         let before = self.own[i];
         self.store(id, listing);
@@ -319,8 +319,19 @@ impl Index {
         let base = self.len() as NodeId;
         self.insert(Scanned { records, roots: wanted.iter().filter(|w| **w).count() });
         for (i, bytes) in fresh.into_iter().enumerate().filter(|(i, b)| wanted[*i] && *b != 0) {
-            self.history.record(&self.path(base + renumbered[i]), bytes as i64, now);
+            self.history.record(&self.path(base + renumbered[i]), bytes as i64, true, now);
         }
+    }
+
+    /// Newly consumed space in a directory and everything below it.
+    pub fn fresh_below(&self, id: NodeId) -> u64 {
+        let mut stack = vec![id];
+        let mut sum = 0;
+        while let Some(n) = stack.pop() {
+            stack.extend(self.children(n));
+            sum += self.own[n as usize].fresh;
+        }
+        sum
     }
 
     /// Drops a directory and everything below it.
@@ -353,7 +364,7 @@ impl Index {
             self.dead += 1;
         }
         if fresh != 0 {
-            self.history.record(&path, -(fresh as i64), now);
+            self.history.record(&path, -(fresh as i64), true, now);
         }
     }
 

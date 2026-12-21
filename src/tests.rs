@@ -216,7 +216,7 @@ fn save_and_load_round_trip() {
     d.file("a/x", 2);
     d.clone("a/x", "b/x");
     let mut i = d.scan();
-    i.history.record(b"a", 42, 1000);
+    i.history.record(b"a", 42, false, 1000);
     i.history.sample_free(99, 1000);
     let file = d.0.join("index.lz4");
     let before = everything(&mut i);
@@ -238,7 +238,7 @@ fn old_history_gets_coarser_but_keeps_its_total() {
     let mut h = History::default();
     let now = 100 * 86_400;
     for minute in 0..600 {
-        h.record(b"a", 1, now - 5 * 86_400 + minute * 60);
+        h.record(b"a", 1, false, now - 5 * 86_400 + minute * 60);
     }
     let before = h.changes.len();
     h.prune(now);
@@ -342,4 +342,192 @@ fn growth_in_a_folder_that_was_deleted_again_cancels_out() {
         m
     });
     assert_eq!(sums, [(b"keep/tmp".to_vec(), 0)].into());
+}
+
+mod sessions {
+    use crate::hook::edit_settings;
+    use crate::ledger::{Change, Ledger, Target, Who};
+    use serde_json::{Map, Value, json};
+
+    const GB: i64 = 1_000_000_000;
+
+    fn who(id: &str, project: &str) -> Who {
+        Who {
+            session: id.into(),
+            agent: "claude".into(),
+            cwd: project.into(),
+            project: Some(project.into()),
+            scratch: Some(format!("private/tmp/{id}")),
+        }
+    }
+    fn files(path: &str, bytes: i64) -> Change {
+        Change { path: path.into(), bytes, tree: false }
+    }
+    fn folder(path: &str, bytes: i64) -> Change {
+        Change { path: path.into(), bytes, tree: true }
+    }
+    /// certain, likely, unsure
+    fn sums(l: &Ledger, id: &str) -> (i64, i64, i64) {
+        let s = l.get(id).unwrap();
+        (s.certain() as i64, (s.holds() - s.certain()) as i64, s.unsure() as i64)
+    }
+
+    #[test]
+    fn space_goes_to_the_session_whose_place_it_is() {
+        let mut l = Ledger::default();
+        l.begin(&who("a", "u/arc"), "1", vec![], 0);
+        l.begin(&who("b", "u/dsk"), "1", vec![], 0);
+        let changes = vec![folder("u/dsk/target", 3 * GB), files("private/tmp/a/x", GB), files("u/arc", GB), files("u/arcade", GB)];
+        l.apply(changes, false, 1);
+        assert_eq!(sums(&l, "a"), (GB, GB, GB));
+        assert_eq!(sums(&l, "b"), (0, 3 * GB, GB));
+    }
+
+    #[test]
+    fn a_shared_project_is_unsure_unless_one_is_running() {
+        let mut l = Ledger::default();
+        l.begin(&who("a", "u/dsk"), "1", vec![], 0);
+        l.seen(&who("b", "u/dsk"), 0);
+        l.apply(vec![files("u/dsk", GB)], false, 1);
+        assert_eq!((sums(&l, "a"), sums(&l, "b")), ((0, GB, 0), (0, 0, 0)));
+        l.begin(&who("b", "u/dsk"), "1", vec![], 2);
+        l.apply(vec![files("u/dsk", GB)], false, 3);
+        assert_eq!((sums(&l, "a"), sums(&l, "b")), ((0, GB, GB), (0, 0, GB)));
+    }
+
+    #[test]
+    fn naming_another_sessions_project_does_not_claim_it() {
+        let mut l = Ledger::default();
+        l.seen(&who("a", "u/arc"), 0);
+        let named = vec![Target { path: "u/arc".into(), exact: false }, Target { path: "u".into(), exact: true }];
+        l.begin(&who("b", "u/dsk"), "1", named, 0);
+        l.apply(vec![files("u/arc/target", GB), files("u", GB), files("u/other", GB)], false, 1);
+        assert_eq!(sums(&l, "a"), (0, 0, GB));
+        assert_eq!(sums(&l, "b"), (0, GB, 2 * GB));
+    }
+
+    #[test]
+    fn changes_nobody_ran_a_command_for_are_nobodys() {
+        let mut l = Ledger::default();
+        l.begin(&who("a", "u/arc"), "1", vec![], 0);
+        l.end("a", "1", false, 10);
+        // Read a moment after the command ended, so still perhaps its doing.
+        l.apply(vec![files("Users/x/.cargo/registry", GB)], false, 12);
+        assert_eq!(sums(&l, "a").2, GB);
+        l.apply(vec![files("Users/x/.cargo/registry", GB)], false, 60);
+        assert_eq!(sums(&l, "a").2, GB);
+        // After its turn, a build started by hand is not the agent's.
+        l.idle("a", true, 61);
+        l.apply(vec![files("u/arc", GB)], false, 62);
+        l.idle("a", false, 63);
+        l.apply(vec![files("u/arc", GB)], false, 64);
+        assert_eq!(sums(&l, "a").1, GB);
+        // Apps write to these all the time.
+        l.begin(&who("a", "u/arc"), "2", vec![], 100);
+        l.apply(vec![files("Users/x/Library/Caches/Chrome", GB), files("Users/x/Library/pnpm/store", GB)], false, 101);
+        assert_eq!(sums(&l, "a").2, 2 * GB);
+    }
+
+    #[test]
+    fn deleting_takes_it_off_whoever_added_it() {
+        let mut l = Ledger::default();
+        l.begin(&who("a", "u/arc"), "1", vec![], 0);
+        l.apply(vec![folder("u/arc/target", 3 * GB), files("u/arc/logs", GB)], false, 1);
+        // Files deep inside a tree it added as a whole.
+        l.apply(vec![files("u/arc/target/debug", -GB)], false, 2);
+        assert_eq!(sums(&l, "a").1, 3 * GB);
+        // Someone else deletes all of it, partly older than the session.
+        l.seen(&who("b", "u/dsk"), 3);
+        l.apply(vec![folder("u/arc/target", -2 * GB), folder("u/arc/logs", -5 * GB)], false, 3);
+        assert_eq!(sums(&l, "a"), (0, 0, 0));
+        assert_eq!(l.get("a").unwrap().freed as i64, 4 * GB);
+        assert_eq!(l.get("a").unwrap().added as i64, 4 * GB);
+    }
+
+    #[test]
+    fn deleting_shrinks_what_was_unsure_higher_up() {
+        let mut l = Ledger::default();
+        l.begin(&who("a", "u/arc"), "1", vec![], 0);
+        l.apply(vec![folder("v/new", 3 * GB), folder("v/new/x", -GB)], false, 1);
+        assert_eq!(sums(&l, "a").2, 2 * GB);
+        assert_eq!(l.claimed_inside("u"), ["u/arc"]);
+        assert!(l.claimed_inside("u/arc").is_empty());
+    }
+
+    #[test]
+    fn replayed_changes_only_take_away() {
+        let mut l = Ledger::default();
+        l.begin(&who("a", "u/arc"), "1", vec![], 0);
+        l.apply(vec![files("u/arc", 2 * GB)], false, 1);
+        l.apply(vec![files("u/arc", GB), files("u/arc", -GB)], true, 2);
+        assert_eq!(sums(&l, "a").1, GB);
+    }
+
+    #[test]
+    fn notes_come_only_after_real_growth_and_once() {
+        let mut l = Ledger::default();
+        let mut step = |id: &str, bytes: i64, scarce: bool, at: i64| {
+            l.begin(&who("a", "u/arc"), id, vec![], at);
+            l.apply(vec![files("u/arc", bytes)], false, at);
+            l.end("a", id, scarce, at)
+        };
+        assert_eq!(step("1", GB * 3 / 10, false, 0), None);
+        let note = step("2", GB * 3 / 10, false, 1).unwrap();
+        assert_eq!((note.added as i64, note.holds as i64), (GB * 6 / 10, GB * 6 / 10));
+        assert_eq!(note.places, vec![("u/arc".to_string(), note.added)]);
+        assert_eq!(step("3", GB / 5, false, 2), None);
+        assert!(step("4", 0, true, 3).is_some());
+        // Written and deleted again: nothing to say.
+        assert_eq!(step("5", GB / 5, true, 4).map(|n| n.added as i64), Some(GB / 5));
+        l.apply(vec![files("u/arc", GB), files("u/arc", -GB)], false, 5);
+        assert_eq!(l.end("a", "5", false, 5), None);
+    }
+
+    #[test]
+    fn the_ledger_survives_a_restart() {
+        let mut l = Ledger::default();
+        l.begin(&who("abc-1", "u/arc"), "1", vec![], 0);
+        l.apply(vec![folder("u/arc/target", GB)], false, 1);
+        let again: Ledger = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
+        assert_eq!(sums(&again, "abc-1"), (0, GB, 0));
+        assert!(again.find("abc").is_some() && again.find("").is_none() && again.find("x").is_none());
+    }
+
+    #[test]
+    fn setup_only_touches_its_own_hooks() {
+        let text = json!({"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}, "z": 1}).to_string();
+        let before: Map<String, Value> = serde_json::from_str(&text).unwrap();
+        let mut s = before.clone();
+        edit_settings(&mut s, "/a b/dsk", true).unwrap();
+        let once = s.clone();
+        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(s["hooks"]["PreToolUse"][0]["matcher"], "Bash");
+        edit_settings(&mut s, "/a b/dsk", true).unwrap();
+        assert_eq!(s, once);
+        edit_settings(&mut s, "/a b/dsk", false).unwrap();
+        assert_eq!(serde_json::to_string(&s).unwrap(), serde_json::to_string(&before).unwrap());
+        let mut odd: Map<String, Value> = serde_json::from_str(r#"{"hooks": []}"#).unwrap();
+        assert!(edit_settings(&mut odd, "dsk", true).is_err());
+    }
+
+    #[test]
+    fn commands_name_the_folders_they_write_to() {
+        let dir = super::Dir::new("targets");
+        let home = dir.0.join("home");
+        for d in ["home/code/one/.git", "home/code/two/.git", "home/Downloads", "home/plain"] {
+            std::fs::create_dir_all(dir.0.join(d)).unwrap();
+        }
+        let base = crate::hook::on_volume(&home).unwrap();
+        let named = |command: &str| -> Vec<(String, bool)> {
+            crate::hook::targets(command, &home.join("code/one"), &home)
+                .into_iter()
+                .map(|t| (t.path.strip_prefix(&base).unwrap().trim_start_matches('/').to_string(), t.exact))
+                .collect()
+        };
+        let p = |path: &str, exact| (path.to_string(), exact);
+        assert_eq!(named("cd ../two && make"), [p("code/two", false)]);
+        assert_eq!(named("du -sh ~/code/"), [p("code", true)]);
+        assert_eq!(named("curl https://x.y/z -o $HOME/Downloads/z.iso"), [p("Downloads", true), p("Downloads/z.iso", false)]);
+        assert_eq!(named("git clone git@h:a/b ~/plain/new/deep; ls $X/y"), [p("code/one", true), p("code/one/git@h:a", false), p("plain", true), p("plain/new", false)]);
+    }
 }

@@ -1,5 +1,6 @@
 //! Messages between the CLI and the daemon: one JSON object per line.
 
+use crate::ledger::{Target, Who};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -14,6 +15,14 @@ pub enum Request {
     Files { path: String, limit: usize },
     Rescan,
     Stop,
+    /// What one agent session added, by id or the start of it.
+    Session { id: String },
+    Agents,
+    /// From agent hooks. Paths in these are relative to the volume.
+    Seen { who: Who },
+    Begin { who: Who, action: String, targets: Vec<Target> },
+    End { session: String, action: String },
+    Idle { session: String, background: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +34,9 @@ pub enum Response {
     Tree(Tree),
     Grow(Grow),
     Files(Files),
+    Session(Session),
+    Agents(Agents),
+    Note(Note),
     Ok,
     Error { message: String },
 }
@@ -121,4 +133,50 @@ pub struct Status {
     pub overlap: u64,
     pub unreadable: Vec<String>,
     pub last_answer_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Place {
+    pub path: String,
+    pub bytes: u64,
+}
+
+/// What an agent session added to the disk and has not cleaned up.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub agent: String,
+    pub cwd: String,
+    pub started: i64,
+    pub seen: i64,
+    pub running: bool,
+    /// Still there, `certain` and `likely` together.
+    pub holds: u64,
+    /// In the session's own scratch folders.
+    pub certain: u64,
+    pub certain_places: Vec<Place>,
+    /// In its project, or folders its commands named.
+    pub likely: u64,
+    pub likely_places: Vec<Place>,
+    /// Appeared elsewhere while it ran commands, so perhaps not its own.
+    pub unsure: u64,
+    pub unsure_places: Vec<Place>,
+    /// Everything it ever added, including what is gone again.
+    pub added: u64,
+    /// Space it freed that no session had added.
+    pub freed: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Agents {
+    pub sessions: Vec<Session>,
+}
+
+/// Growth worth telling an agent about.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Note {
+    pub added: u64,
+    pub places: Vec<Place>,
+    pub holds: u64,
+    pub free: u64,
 }
