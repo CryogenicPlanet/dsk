@@ -166,10 +166,10 @@ On an M4 Max, for a project with 125,000 files:
 
 The gap grows with the folder. With 3.3 million files, `du` took 78 seconds and `dsk` took 12 milliseconds.
 
-To race them on your own folder with [hyperfine](https://github.com/sharkdp/hyperfine), run
-[`demo.sh`](demo.sh):
+To race them yourself with [hyperfine](https://github.com/sharkdp/hyperfine), run [`demo.sh`](demo.sh):
 
 ```sh
+./demo.sh                 # the whole disk, about 7 minutes a race for 9 million files
 ./demo.sh warm ~/code     # from the index
 ./demo.sh cold ~/code     # straight from disk
 ```

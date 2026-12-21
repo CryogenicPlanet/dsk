@@ -1,28 +1,39 @@
 #!/bin/bash
-# Races dsk against du and find with hyperfine, with output short enough to record.
+# Races find, du and dsk with hyperfine, with output short enough to record.
+#   ./demo.sh                  all three races below, on the whole disk
 #   ./demo.sh cold  [folder]   dsk reads the folder from disk, without its index
 #   ./demo.sh warm  [folder]   dsk answers from its index, as it normally does
 #   ./demo.sh write [folder]   a file is written before every run, and dsk still has to count it
-#   ./demo.sh       [folder]   all three
+#   ./demo.sh       [folder]   all three on one folder
+#
+# find and du can take minutes to read a whole disk, so everything runs once there, and 5 times on a folder.
+# RUNS=3 changes that.
 #
 # "cold" means without dsk's index. macOS keeps file metadata in memory, for du as much as for dsk. To clear
 # that too, run PURGE=1 ./demo.sh cold: it runs `sudo purge` before every run, which slows down the whole Mac
-# for a moment. RUNS=3 sets the number of runs for du and find.
+# for a moment.
 set -euo pipefail
 
 modes="cold warm write"
 case "${1:-}" in cold | warm | write) modes=$1; shift ;; esac
-dir="$(cd "${1:-.}" && pwd)"
-runs="${RUNS:-5}"
+disk=/System/Volumes/Data
+dir="$(cd "${1:-$disk}" && pwd)"
+[ "$dir" = / ] && dir=$disk
+if [ "$dir" = "$disk" ]; then
+  name="Whole disk" runs="${RUNS:-1}" warmup=0 unit=second probe="$HOME/.dsk-demo-$$"
+else
+  name="$(basename "$dir")" runs="${RUNS:-5}" warmup=1 unit=millisecond probe="$dir/.dsk-demo-$$"
+fi
 command -v hyperfine >/dev/null || { echo "Install hyperfine first: brew install hyperfine"; exit 1; }
 command -v dsk >/dev/null || { echo "Install dsk first: curl -fsSL https://dsk.slop.cryo.wtf/install | bash"; exit 1; }
 
 cd "$dir"
-probe="$dir/.dsk-demo-$$"
 trap 'rm -f "$probe"' EXIT
 
 # Whether dsk has read the disk once and has seen the latest changes in this folder.
 caught_up() { dsk --json ls . 2>/dev/null | grep -q '"catching_up":false'; }
+# find, du and then the dsk command given. -i because find and du fail on folders they may not read.
+race() { hyperfine -N -i -u "$unit" --runs "$runs" -n "find" "find -x . -type f -size +100M" -n "du" "du -shx ." "$@"; }
 title() { printf '\n\033[1m%s\033[0m\n\n' "$*"; }
 
 for wait in $(seq 1 90); do
@@ -34,28 +45,26 @@ done
 
 # The folder's own total comes first.
 files="$(dsk --json ls . | grep -o '"files":[0-9]*' | head -1 | cut -d: -f2)"
-title "$(basename "$dir"): $(printf "%'d" "$files") files"
+title "$name: $(printf "%'d" "$files") files"
 
 for mode in $modes; do
   case $mode in
     cold)
       title "Cold: no index, straight from disk"
-      clear_cache=(--warmup 1)
+      clear_cache=(--warmup "$warmup")
       if [ -n "${PURGE:-}" ]; then
         sudo -v
         clear_cache=(--prepare "sudo purge")
       fi
-      hyperfine -N --runs "$runs" "${clear_cache[@]}" -n "du" "du -sh ." -n "dsk" "dsk --no-index ls ."
+      race "${clear_cache[@]}" -n "dsk" "dsk --no-index ls ."
       ;;
     warm)
       title "Warm: from the index"
-      hyperfine -N --runs "$runs" --warmup 1 \
-        -n "find" "find . -type f -size +100M" -n "du" "du -sh ." -n "dsk" "dsk ls ."
+      race --warmup "$warmup" -n "dsk" "dsk ls ."
       ;;
     write)
       title "Right after writing a file"
-      hyperfine -N --runs "$runs" --prepare "dd if=/dev/urandom of=$probe bs=1m count=1" \
-        -n "du" "du -sh ." -n "dsk" "dsk ls ."
+      race --prepare "dd if=/dev/urandom of=$probe bs=1m count=1" -n "dsk" "dsk ls ."
       ;;
   esac
 done
