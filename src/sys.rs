@@ -99,16 +99,27 @@ impl Drop for Fd {
     }
 }
 
-pub type Buffer = Vec<u64>;
+pub struct Buffer {
+    raw: Vec<u64>,
+    path: Vec<u8>,
+}
+
 pub fn buffer() -> Buffer {
-    vec![0; 32 * 1024]
+    Buffer { raw: vec![0; 32 * 1024], path: Vec::with_capacity(1024) }
 }
 
 /// Lists a directory with every attribute we need, many entries per syscall.
 pub fn read_dir(path: &[u8], dev: i32, buf: &mut Buffer, mut each: impl FnMut(Entry<'_>)) -> io::Result<()> {
-    let c = cstr(path)?;
-    // SAFETY: valid C string; the descriptor is owned by `Fd`.
-    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if path.contains(&0) {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    buf.path.clear();
+    buf.path.extend_from_slice(path);
+    buf.path.push(0);
+    // SAFETY: NUL-terminated path without interior NULs; the descriptor is owned by `Fd`.
+    let fd = unsafe {
+        libc::open(buf.path.as_ptr().cast(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+    };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -126,7 +137,7 @@ pub fn read_dir(path: &[u8], dev: i32, buf: &mut Buffer, mut each: impl FnMut(En
     loop {
         // SAFETY: buffer pointer and length match; the kernel stays in bounds.
         let n = unsafe {
-            getattrlistbulk(fd.0, &mut al, buf.as_mut_ptr().cast(), buf.len() * 8, u64::from(FSOPT_ATTR_CMN_EXTENDED))
+            getattrlistbulk(fd.0, &mut al, buf.raw.as_mut_ptr().cast(), buf.raw.len() * 8, u64::from(FSOPT_ATTR_CMN_EXTENDED))
         };
         if n < 0 {
             let err = io::Error::last_os_error();
@@ -138,7 +149,7 @@ pub fn read_dir(path: &[u8], dev: i32, buf: &mut Buffer, mut each: impl FnMut(En
         if n == 0 {
             return Ok(());
         }
-        let mut record = buf.as_ptr().cast::<u8>();
+        let mut record = buf.raw.as_ptr().cast::<u8>();
         for _ in 0..n {
             // SAFETY: the kernel packs `n` records, each led by its own length,
             // with attributes in bit order and only those named in `returned`.

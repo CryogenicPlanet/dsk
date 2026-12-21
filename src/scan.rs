@@ -4,18 +4,24 @@ use crate::index::{Big, NodeId, Own, Shared};
 use crate::sys::{self, Buffer, Entry, Kind};
 use bytemuck::{Pod, Zeroable};
 use rustc_hash::FxHashMap;
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// With metadata in memory the kernel serialises the work, and more than about
-/// 4 threads slow each other down. When it comes from the SSD, threads mostly
-/// wait, and 12 finish a whole disk 40% sooner than 4.
+/// Adaptive concurrency: start at 4 threads (fast startup, low contention on
+/// small cached trees), ramp up in steps of 2 up to 12 when waiting on SSD or
+/// scaling well, and back off when XNU spinlock contention spikes CPU per op.
 const THREADS: usize = 4;
-const EXTRA_THREADS: usize = 8;
-const JUDGE_AFTER: Duration = Duration::from_millis(1500);
-/// Fraction of its time a thread computes, below which it is mostly waiting.
-const MOSTLY_WAITING: f64 = 0.5;
+const MAX_THREADS: usize = 12;
+const FIRST_SAMPLE: Duration = Duration::from_millis(150);
+const SAMPLE_EVERY: Duration = Duration::from_millis(250);
+/// Fraction of its time a thread computes below which more threads help.
+const SCALE_UP_BUSY: f64 = 0.65;
+/// Above this CPU fraction AND a 2.2x jump in CPU-per-op, XNU is spinning.
+const SPIN_BUSY: f64 = 0.72;
+const SPIN_CPU_RATIO: f64 = 2.2;
 
 /// Below this, a partly shared file is counted as if it were unshared.
 const PRIVATE_SIZE_MIN: u64 = 128 * 1024;
@@ -184,15 +190,38 @@ struct Job {
     path: Vec<u8>,
 }
 
+/// Orders shared jobs by ascending `ino` in a `BinaryHeap` for APFS B-tree locality.
+struct MinInoJob(Job);
+impl PartialEq for MinInoJob {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ino == other.0.ino
+    }
+}
+impl Eq for MinInoJob {}
+impl PartialOrd for MinInoJob {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for MinInoJob {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.0.ino.cmp(&self.0.ino)
+    }
+}
+
 struct State {
-    jobs: Vec<Job>,
+    jobs: BinaryHeap<MinInoJob>,
     idle: usize,
-    workers: usize,
+    spawned: usize,
+    target: usize,
+    done: bool,
 }
 
 struct Queue {
     state: Mutex<State>,
     wake: Condvar,
+    shared_len: AtomicUsize,
+    target: AtomicUsize,
 }
 
 impl Queue {
@@ -200,19 +229,8 @@ impl Queue {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// After a short trial, decides whether more threads would help, and if so
-    /// counts them in before they start, so nobody finishes early.
-    fn grow(&self) -> usize {
-        let (started, cpu) = (Instant::now(), sys::cpu_time());
-        let g = self.lock();
-        let (mut g, _) =
-            self.wake.wait_timeout_while(g, JUDGE_AFTER, |s| s.idle < s.workers).unwrap_or_else(PoisonError::into_inner);
-        let busy = (sys::cpu_time() - cpu).as_secs_f64() / (started.elapsed().as_secs_f64() * THREADS as f64);
-        if g.idle == g.workers || busy > MOSTLY_WAITING {
-            return 0;
-        }
-        g.workers += EXTRA_THREADS;
-        EXTRA_THREADS
+    fn needs_work(&self) -> bool {
+        self.shared_len.load(Relaxed) < self.target.load(Relaxed) * 4
     }
 }
 
@@ -228,36 +246,123 @@ pub struct Scanned {
 pub fn tree(roots: Vec<Root>, dev: i32, known: Known<'_>, progress: &Progress) -> Scanned {
     let count = roots.len();
     let next = AtomicU32::new(count as u32);
-    let jobs: Vec<Job> = roots
+    let jobs: BinaryHeap<MinInoJob> = roots
         .into_iter()
         .zip(0..)
-        .map(|(r, id)| Job { id, parent: r.parent, name: r.name, ino: r.ino, empty: r.empty, path: r.path })
+        .map(|(r, id)| MinInoJob(Job { id, parent: r.parent, name: r.name, ino: r.ino, empty: r.empty, path: r.path }))
         .collect();
-    let queue = Queue { state: Mutex::new(State { jobs, idle: 0, workers: THREADS }), wake: Condvar::new() };
+    let initial_len = jobs.len();
+    let queue = Queue {
+        state: Mutex::new(State { jobs, idle: 0, spawned: THREADS, target: THREADS, done: false }),
+        wake: Condvar::new(),
+        shared_len: AtomicUsize::new(initial_len),
+        target: AtomicUsize::new(THREADS),
+    };
+    let (queue, next) = (&queue, &next);
     let records = std::thread::scope(|s| {
-        let spawn = |_| s.spawn(|| work(&queue, &next, dev, known, progress));
-        let mut workers: Vec<_> = (0..THREADS).map(spawn).collect();
-        workers.extend((0..queue.grow()).map(spawn));
+        let mut workers: Vec<_> = (0..THREADS).map(|wid| s.spawn(move || work(queue, wid, next, dev, known, progress))).collect();
+        let mut prev_time = Instant::now();
+        let mut prev_cpu = sys::cpu_time();
+        let mut prev_ops = progress.dirs.load(Relaxed) + progress.files.load(Relaxed) / 8;
+        let mut base_cpu_per_op: Option<f64> = None;
+        let mut wait = FIRST_SAMPLE;
+        loop {
+            let g = queue.lock();
+            let (mut g, _) = queue.wake.wait_timeout_while(g, wait, |st| !st.done).unwrap_or_else(PoisonError::into_inner);
+            if g.done {
+                break;
+            }
+            wait = SAMPLE_EVERY;
+            let now = Instant::now();
+            let cpu = sys::cpu_time();
+            let ops = progress.dirs.load(Relaxed) + progress.files.load(Relaxed) / 8;
+            let dt = (now - prev_time).as_secs_f64().max(1e-6);
+            let dcpu = (cpu.saturating_sub(prev_cpu)).as_secs_f64();
+            let dops = ops.saturating_sub(prev_ops);
+            prev_time = now;
+            prev_cpu = cpu;
+            prev_ops = ops;
+
+            let cur = g.target;
+            let busy = dcpu / (dt * cur as f64);
+            let cpu_per_op = if dops >= 64 { Some(dcpu / dops as f64) } else { None };
+            if let Some(cpo) = cpu_per_op {
+                base_cpu_per_op = Some(match base_cpu_per_op {
+                    Some(b) if cur > THREADS => b.min(cpo),
+                    Some(b) => b * 0.7 + cpo * 0.3,
+                    None => cpo,
+                });
+            }
+            let ratio = cpu_per_op.zip(base_cpu_per_op).map_or(1.0, |(c, b)| if b > 0.0 { c / b } else { 1.0 });
+
+            let mut new_target = cur;
+            if cur < MAX_THREADS && busy < SCALE_UP_BUSY && ratio < SPIN_CPU_RATIO {
+                new_target = (cur + 2).min(MAX_THREADS);
+            } else if cur > THREADS && busy > SPIN_BUSY && ratio > SPIN_CPU_RATIO {
+                new_target = (cur - 2).max(THREADS);
+            }
+            if new_target != cur {
+                g.target = new_target;
+                queue.target.store(new_target, Relaxed);
+                let mut to_spawn = Vec::new();
+                while g.spawned < new_target {
+                    let wid = g.spawned;
+                    g.spawned += 1;
+                    to_spawn.push(wid);
+                }
+                drop(g);
+                for wid in to_spawn {
+                    workers.push(s.spawn(move || work(queue, wid, next, dev, known, progress)));
+                }
+                queue.wake.notify_all();
+            }
+        }
         workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
     });
     Scanned { records, roots: count }
 }
 
-fn work(queue: &Queue, next: &AtomicU32, dev: i32, known: Known<'_>, progress: &Progress) -> Vec<Record> {
+fn work(queue: &Queue, worker_id: usize, next: &AtomicU32, dev: i32, known: Known<'_>, progress: &Progress) -> Vec<Record> {
     let mut done = Vec::new();
     let mut buf = sys::buffer();
     let mut local: Vec<Job> = Vec::new();
+    let mut local_dirs = 0u64;
+    let mut local_files = 0u64;
     loop {
+        if worker_id >= queue.target.load(Relaxed) && !local.is_empty() {
+            let mut g = queue.lock();
+            g.jobs.extend(local.drain(..).map(MinInoJob));
+            queue.shared_len.store(g.jobs.len(), Relaxed);
+            drop(g);
+            queue.wake.notify_all();
+        }
         let Some(job) = local.pop() else {
-            if !steal(queue, &mut local) {
+            if local_dirs > 0 {
+                progress.dirs.fetch_add(local_dirs, Relaxed);
+                progress.files.fetch_add(local_files, Relaxed);
+                local_dirs = 0;
+                local_files = 0;
+            }
+            if !steal(queue, worker_id, &mut local) {
                 return done;
             }
             continue;
         };
         let mut listing = if job.empty { Listing::default() } else { list(&job.path, job.ino, dev, known, &mut buf) };
-        progress.dirs.fetch_add(1, Relaxed);
-        progress.files.fetch_add(u64::from(listing.own.files), Relaxed);
-        for child in std::mem::take(&mut listing.children) {
+        local_dirs += 1;
+        local_files += u64::from(listing.own.files);
+        if local_dirs >= 32 {
+            progress.dirs.fetch_add(local_dirs, Relaxed);
+            progress.files.fetch_add(local_files, Relaxed);
+            local_dirs = 0;
+            local_files = 0;
+        }
+        let mut children = std::mem::take(&mut listing.children);
+        // Visit siblings in ascending inode order (LIFO pop) for APFS B-tree locality.
+        if children.len() > 1 {
+            children.sort_unstable_by(|a, b| b.ino.cmp(&a.ino));
+        }
+        for child in children {
             local.push(Job {
                 id: next.fetch_add(1, Relaxed),
                 parent: job.id,
@@ -268,12 +373,13 @@ fn work(queue: &Queue, next: &AtomicU32, dev: i32, known: Known<'_>, progress: &
             });
         }
         done.push(Record { id: job.id, parent: job.parent, name: job.name, ino: job.ino, listing });
-        if local.len() > 1 {
+        if local.len() > 1 && queue.needs_work() {
             let mut g = queue.lock();
-            if g.jobs.len() < g.workers * 4 {
+            if g.jobs.len() < g.target * 4 {
                 // Give away the oldest half: closest to the root, so most work.
                 let half = local.len() / 2;
-                g.jobs.extend(local.drain(..half));
+                g.jobs.extend(local.drain(..half).map(MinInoJob));
+                queue.shared_len.store(g.jobs.len(), Relaxed);
                 drop(g);
                 queue.wake.notify_all();
             }
@@ -282,20 +388,32 @@ fn work(queue: &Queue, next: &AtomicU32, dev: i32, known: Known<'_>, progress: &
 }
 
 /// Refills `local` from the shared queue; false once every worker is idle.
-fn steal(queue: &Queue, local: &mut Vec<Job>) -> bool {
+fn steal(queue: &Queue, worker_id: usize, local: &mut Vec<Job>) -> bool {
     let mut g = queue.lock();
     g.idle += 1;
     loop {
-        if !g.jobs.is_empty() {
-            let take = (g.jobs.len() / g.workers).clamp(1, 64);
-            let from = g.jobs.len() - take;
-            local.extend(g.jobs.drain(from..));
-            g.idle -= 1;
-            return true;
+        if g.done {
+            return false;
         }
-        if g.idle == g.workers {
+        if g.jobs.is_empty() && g.idle == g.spawned {
+            g.done = true;
             queue.wake.notify_all();
             return false;
+        }
+        if worker_id < g.target && !g.jobs.is_empty() {
+            let active = g.target.min(g.spawned).max(1);
+            let take = (g.jobs.len() / active).clamp(1, 64);
+            let start = local.len();
+            for _ in 0..take {
+                if let Some(MinInoJob(j)) = g.jobs.pop() {
+                    local.push(j);
+                }
+            }
+            // Reverse so `local.pop()` visits the smallest `ino` first.
+            local[start..].reverse();
+            queue.shared_len.store(g.jobs.len(), Relaxed);
+            g.idle -= 1;
+            return true;
         }
         g = queue.wake.wait(g).unwrap_or_else(PoisonError::into_inner);
     }
