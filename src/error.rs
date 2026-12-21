@@ -14,6 +14,8 @@ pub enum Error {
     BadIndex(&'static str),
     #[error("no agent session {0} is recorded; `dsk agents` lists them")]
     NoSession(String),
+    #[error("this command runs in a sandbox that blocks dsk's background process; run dsk outside the sandbox")]
+    Sandboxed,
     #[error("{0}")]
     Usage(String),
     #[error("daemon: {0}")]

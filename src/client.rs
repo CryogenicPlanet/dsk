@@ -4,7 +4,7 @@ use crate::daemon::{self, Paths, VOLUME};
 use crate::error::{Context, Error, Result};
 use crate::proto::{Phase, Request, Response};
 use crate::sys;
-use std::io::{BufRead, BufReader, IsTerminal, Write};
+use std::io::{BufRead, BufReader, ErrorKind, IsTerminal, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -61,8 +61,10 @@ pub fn tell(request: &Request) -> Option<Response> {
 
 fn connect(paths: &Paths) -> Result<UnixStream> {
     let socket = paths.socket();
-    if let Ok(s) = UnixStream::connect(&socket) {
-        return Ok(s);
+    match UnixStream::connect(&socket) {
+        Ok(s) => return Ok(s),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => return Err(Error::Sandboxed),
+        Err(_) => {}
     }
     start(paths)?;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -95,7 +97,11 @@ pub fn ask(request: &Request) -> Result<Response> {
     let progress = std::io::stderr().is_terminal();
     let mut shown = false;
     loop {
-        match exchange(connect(&paths)?, request)? {
+        let stream = match connect(&paths) {
+            Err(Error::Sandboxed) => return daemon::answer_saved(&paths, request),
+            other => other?,
+        };
+        match exchange(stream, request)? {
             Response::Busy { phase, files, dirs } => {
                 if phase == Phase::Scanning && one_folder {
                     return daemon::answer_unindexed(request);

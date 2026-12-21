@@ -27,12 +27,6 @@ const MAX_PLACES: usize = 4000;
 /// Changes outside a command's folders are read a moment after it ends.
 const LATE: i64 = 5;
 
-/// Growth since the last note that is worth telling the agent about, or a
-/// tenth of what it holds if that is more, so large jobs are not nagged.
-const NOTE_AFTER: u64 = 500_000_000;
-/// The same when the disk is nearly full.
-const NOTE_AFTER_WHEN_SCARCE: u64 = 100_000_000;
-
 /// A change to the disk. `tree` means a whole folder appeared or disappeared,
 /// as opposed to files directly inside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +72,8 @@ impl Action {
 pub struct Session {
     pub agent: String,
     pub cwd: String,
+    #[serde(default)]
+    parent: Option<String>,
     pub started: i64,
     pub seen: i64,
     /// Project folders, and when a command last ran there.
@@ -91,7 +87,7 @@ pub struct Session {
     /// Space it freed that no session had added.
     pub freed: u64,
     /// What it added since it was last told.
-    #[serde(skip)]
+    #[serde(default)]
     untold: BTreeMap<String, u64>,
     #[serde(skip)]
     actions: BTreeMap<String, Action>,
@@ -103,6 +99,9 @@ pub struct Who {
     pub session: String,
     pub agent: String,
     pub cwd: String,
+    /// The session whose command started this one, if any.
+    #[serde(default)]
+    pub parent: Option<String>,
     /// The project it works in, unless that is too broad to claim, like home.
     pub project: Option<String>,
     pub scratch: Option<String>,
@@ -231,6 +230,7 @@ impl Session {
         if let Some(untold) = self.untold.get_mut(path) {
             *untold = untold.saturating_sub(likely + certain);
         }
+        self.untold.retain(|_, bytes| *bytes > 0);
         likely + certain
     }
 
@@ -290,6 +290,7 @@ impl Ledger {
             ..Session::default()
         });
         s.seen = now;
+        s.parent.clone_from(&who.parent);
         if let Some(project) = &who.project {
             s.roots.insert(project.clone(), now);
         }
@@ -307,9 +308,9 @@ impl Ledger {
         }
     }
 
-    /// A command ended. Says so if the agent should hear about its growth.
-    /// `scarce` means the disk is nearly full.
-    pub fn end(&mut self, session: &str, action: &str, scarce: bool, now: i64) -> Option<Note> {
+    /// A command ended. Returns a note if the agent should hear about its
+    /// growth: `enough` says how much that takes, given what it holds.
+    pub fn end(&mut self, session: &str, action: &str, enough: impl Fn(u64) -> Option<u64>, now: i64) -> Option<Note> {
         let s = self.sessions.get_mut(session)?;
         s.seen = now;
         if let Some(a) = s.actions.get_mut(action) {
@@ -317,8 +318,8 @@ impl Ledger {
         }
         s.actions.retain(|_, a| a.ran_lately(now));
         let (added, holds) = (s.untold.values().sum(), s.holds());
-        let enough = if scarce { NOTE_AFTER_WHEN_SCARCE } else { NOTE_AFTER.max(holds / 10) };
-        (added >= enough).then(|| {
+        enough(holds).is_some_and(|enough| added >= enough).then(|| {
+            self.unsaved = true;
             let untold = std::mem::take(&mut s.untold);
             Note { added, places: spread::by_folder(untold.iter().map(|(p, b)| (p.as_str(), *b)), 3), holds }
         })
@@ -376,6 +377,10 @@ impl Ledger {
         if claims.is_empty() {
             return if running.is_empty() || is_background_noise(path) { Verdict::Nobody } else { Verdict::Unsure(running) };
         }
+        // An agent started by another agent's command does the writing; the
+        // other one only waits for it.
+        let waiting: Vec<&String> = claims.iter().filter(|c| c.running).filter_map(|c| self.sessions.get(c.id)?.parent.as_ref()).collect();
+        claims.retain(|c| !waiting.contains(&c.id));
         // Naming someone else's project in a command does not make it yours.
         if claims.iter().any(|c| c.by_project) && claims.iter().any(|c| !c.by_project) && claims.len() > 1 {
             return Verdict::Unsure(claims.iter().map(|c| c.id.clone()).collect());

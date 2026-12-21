@@ -1,6 +1,7 @@
 //! The resident process: keeps the index current and answers questions.
 
 use crate::account::Accounts;
+use crate::alerts;
 use crate::error::{Context, Error, Result};
 use crate::events::{self, Inbox, Watcher};
 use crate::history::History;
@@ -54,6 +55,9 @@ impl Paths {
     }
     pub fn index(&self) -> PathBuf {
         self.dir.join("index.lz4")
+    }
+    pub fn alerts(&self) -> PathBuf {
+        self.dir.join("alerts.json")
     }
     pub fn sessions(&self) -> PathBuf {
         self.dir.join("sessions.json")
@@ -619,7 +623,7 @@ impl Engine {
                 lock(&self.ledger).idle(&session, background, sys::now());
                 return Ok(Response::Ok);
             }
-            Request::End { session, action } => return Ok(self.end(&session, &action)),
+            Request::End { session, action, note } => return Ok(self.end(&session, &action, note)),
             _ => {}
         }
         // Outside the index lock: the callback only needs the inbox.
@@ -653,28 +657,29 @@ impl Engine {
             }
             Request::Grow { path, seconds, limit } => Response::Grow(self.grow(live, &path, seconds, limit, catching_up)?),
             Request::Files { path, limit } => Response::Files(self.files(live, &path, limit)?),
-            Request::Session { id } => {
-                let ledger = lock(&self.ledger);
-                let (id, s) = ledger.find(&id).ok_or_else(|| Error::NoSession(id.clone()))?;
-                Response::Session(session(id, s))
-            }
-            Request::Agents => Response::Agents(Agents { sessions: lock(&self.ledger).all().map(|(id, s)| session(id, s)).collect() }),
+            Request::Session { .. } | Request::Agents => about_sessions(&lock(&self.ledger), &request)?,
             Request::Rescan | Request::Stop | Request::Seen { .. } | Request::Begin { .. } | Request::End { .. } | Request::Idle { .. } => Response::Ok,
         })
     }
 
     /// A command ended: reads the folders it most likely changed, so the
     /// growth is credited to it, and says so if the agent should hear about it.
-    fn end(&self, session: &str, action: &str) -> Response {
+    fn end(&self, session: &str, action: &str, note: bool) -> Response {
         self.receive_all_changes();
         if let Some(live) = lock(&self.live).as_mut() {
             let scopes = lock(&self.ledger).get(session).map(|s| s.scopes(action)).unwrap_or_default();
             scopes.iter().for_each(|scope| self.refresh(live, scope.as_bytes()));
         }
         let space = sys::space(&self.volume_path()).ok();
-        let scarce = space.as_ref().is_some_and(|s| s.free < s.total / 20);
-        match lock(&self.ledger).end(session, action, scarce, sys::now()) {
-            Some(n) => Response::Note(Note { added: n.added, places: places(n.places), holds: n.holds, free: space.map_or(0, |s| s.free) }),
+        let alerts = alerts::read_or_default(&self.paths.alerts());
+        let enough = |holds| space.as_ref().filter(|_| note).and_then(|s| alerts.threshold(s, holds));
+        let note = lock(&self.ledger).end(session, action, enough, sys::now());
+        if note.is_some() {
+            // For agents whose sandbox only lets them read the saved copy.
+            self.save_sessions();
+        }
+        match note {
+            Some(n) => Response::Note(Note { added: n.added, places: places(n.places), holds: n.holds, free: space.as_ref().map_or(0, |s| s.free) }),
             None => Response::Ok,
         }
     }
@@ -859,6 +864,24 @@ fn split_new_tree(index: &Index, ledger: &Ledger, whole: ledger::Change) -> Vec<
 
 fn places(found: Vec<(String, u64)>) -> Vec<Place> {
     found.into_iter().map(|(path, bytes)| Place { path: format!("/{path}"), bytes }).collect()
+}
+
+fn about_sessions(ledger: &Ledger, request: &Request) -> Result<Response> {
+    match request {
+        Request::Session { id } => {
+            let (id, s) = ledger.find(id).ok_or_else(|| Error::NoSession(id.clone()))?;
+            Ok(Response::Session(session(id, s)))
+        }
+        _ => Ok(Response::Agents(Agents { sessions: ledger.all().map(|(id, s)| session(id, s)).collect() })),
+    }
+}
+
+/// Answers from the saved sessions, for a sandbox that blocks the daemon but
+/// lets files be read. They are at most half a minute old.
+pub fn answer_saved(paths: &Paths, request: &Request) -> Result<Response> {
+    let answerable = matches!(request, Request::Session { .. } | Request::Agents) && paths.sessions().exists();
+    let ledger = answerable.then(|| store::load_sessions(&paths.sessions()).ok()).flatten().ok_or(Error::Sandboxed)?;
+    about_sessions(&ledger, request)
 }
 
 fn session(id: &str, s: &ledger::Session) -> Session {

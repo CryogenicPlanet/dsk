@@ -1,5 +1,5 @@
 #!/bin/bash
-# Installs the latest dsk release: curl -fsSL https://dsk.slop.cryo.wtf/install.sh | bash
+# Installs the latest dsk release: curl -fsSL https://dsk.slop.cryo.wtf/install | bash
 # It downloads one binary from GitHub releases, checks its SHA-256 and puts it in ~/.local/bin, or in
 # $DSK_INSTALL_DIR if you set it. It needs no sudo.
 set -euo pipefail

@@ -16,7 +16,7 @@ four ways:
 ## Install
 
 ```sh
-curl -fsSL https://dsk.slop.cryo.wtf/install.sh | bash
+curl -fsSL https://dsk.slop.cryo.wtf/install | bash
 ```
 
 It puts one binary in `~/.local/bin`, for Apple Silicon and Intel. You can
@@ -59,29 +59,45 @@ Coding agents fill disks with builds, worktrees, and scratch files. `dsk` can ke
 what, so they can clean up after themselves:
 
 ```sh
-dsk setup                 # adds hooks to Claude Code's settings (--remove takes them out)
+dsk setup                 # adds hooks to the agents on this Mac (--remove takes them out)
 dsk agents                # every session, by the space it still holds
-dsk session <id>          # where that space is; an agent can leave out the id
+dsk session <id>          # where that space is; most agents can leave out the id
 ```
 
-After a command, the agent gets a short note once its session has added another 500 MB, or a tenth of what it
-already holds if that's more. With less than 5% of the disk free, every 100 MB counts:
+It works with Claude Code, Codex, Antigravity, and Pi. Codex skips new hooks until you approve them, so open
+`codex` and run `/hooks` once. To set up only some agents, name them: `dsk setup claude pi`.
+
+After a command, the agent gets a note if its session has grown a lot:
 
 > dsk: this session's commands added about 2.1 GB of disk space since the last note, mostly 1.9 GB in
 > ~/code/app/target. It now holds 6.4 GB, and 103 GB is free. Delete what you created and no longer need;
 > `dsk session` lists it.
 
+You choose how much is a lot, and whether it matters while there's plenty of space:
+
+```sh
+dsk alerts                            # shows the current setting
+dsk alerts --every 5gb                # a note for every 5 GB
+dsk alerts --every 1gb --below 20%    # only while less than 20% of the disk is free (or --below 100gb)
+dsk alerts --off                      # no notes; --reset goes back to the default
+```
+
+By default, that's every 500 MB, or a tenth of what the session already holds if that's more. With less than 5% of
+the disk free, it's every 100 MB.
+
 macOS doesn't say which program changed a folder, so `dsk` works it out and tells you how sure it is:
 
-| Counted as | Where the space appeared                                                        |
-| ---------- | ------------------------------------------------------------------------------- |
-| Its own    | In the session's own scratch folder.                                            |
-| Likely     | In its project, or in a folder one of its commands named.                       |
-| Unsure     | Anywhere else while it ran a command, or in a folder that two sessions share.   |
+| Counted as | Where the space appeared                                                                  |
+| ---------- | ----------------------------------------------------------------------------------------- |
+| Its own    | In the session's own scratch folder.                                                      |
+| Likely     | In its project, a folder its command named, or a cache its command fills, like `~/.cargo`. |
+| Unsure     | Anywhere else while it ran a command, or in a folder that two sessions share.             |
 
-Unsure space isn't part of a session's total. Only Claude Code is supported so far. If another tool writes to a
-session's project, `dsk` can't tell them apart. The hooks add about 15 milliseconds to each command, and the
-records stay on your Mac for 30 days.
+Unsure space isn't part of a session's total. If an agent starts another one, the space goes to the one that did
+the work. If a program without hooks writes to a session's project, `dsk` can't tell them apart.
+
+The hooks add about 15 milliseconds to each command, and never approve or block one. The records stay on your Mac
+for 30 days.
 
 ## What the columns mean
 

@@ -345,7 +345,10 @@ fn growth_in_a_folder_that_was_deleted_again_cancels_out() {
 }
 
 mod sessions {
-    use crate::hook::edit_settings;
+    use crate::alerts::{Alerts, Level, parse_level, parse_size};
+    use crate::hook::{Agent, Event, answer, parse};
+    use crate::setup::{edit_antigravity, edit_shared, rewrite};
+    use crate::sys::Space;
     use crate::ledger::{Change, Ledger, Target, Who};
     use serde_json::{Map, Value, json};
 
@@ -356,6 +359,7 @@ mod sessions {
             session: id.into(),
             agent: "claude".into(),
             cwd: project.into(),
+            parent: None,
             project: Some(project.into()),
             scratch: Some(format!("private/tmp/{id}")),
         }
@@ -407,10 +411,26 @@ mod sessions {
     }
 
     #[test]
+    fn an_agent_started_by_another_gets_the_credit() {
+        let mut l = Ledger::default();
+        l.begin(&who("outer", "u/arc"), "1", vec![Target { path: "v/work".into(), exact: false }], 0);
+        for project in ["v/work", "u/arc"] {
+            let id = format!("inner {project}");
+            l.begin(&Who { parent: Some("outer".into()), ..who(&id, project) }, "1", vec![], 1);
+            l.apply(vec![files(project, GB)], false, 2);
+            assert_eq!((sums(&l, &id), sums(&l, "outer")), ((0, GB, 0), (0, 0, 0)));
+            l.idle(&id, false, 3);
+        }
+        // Once it is done, the outer one is on its own again.
+        l.apply(vec![files("u/arc", GB)], false, 4);
+        assert_eq!(sums(&l, "outer"), (0, GB, 0));
+    }
+
+    #[test]
     fn changes_nobody_ran_a_command_for_are_nobodys() {
         let mut l = Ledger::default();
         l.begin(&who("a", "u/arc"), "1", vec![], 0);
-        l.end("a", "1", false, 10);
+        l.end("a", "1", |_| None, 10);
         // Read a moment after the command ended, so still perhaps its doing.
         l.apply(vec![files("Users/x/.cargo/registry", GB)], false, 12);
         assert_eq!(sums(&l, "a").2, GB);
@@ -466,21 +486,47 @@ mod sessions {
     #[test]
     fn notes_come_only_after_real_growth_and_once() {
         let mut l = Ledger::default();
-        let mut step = |id: &str, bytes: i64, scarce: bool, at: i64| {
+        let half = |_| Some(500_000_000);
+        let mut step = |id: &str, bytes: i64, quiet: bool, at: i64| {
             l.begin(&who("a", "u/arc"), id, vec![], at);
             l.apply(vec![files("u/arc", bytes)], false, at);
-            l.end("a", id, scarce, at)
+            l.end("a", id, |holds| half(holds).filter(|_| !quiet), at)
         };
         assert_eq!(step("1", GB * 3 / 10, false, 0), None);
-        let note = step("2", GB * 3 / 10, false, 1).unwrap();
+        // Enough, but it cannot be told now: nothing is lost.
+        assert_eq!(step("2", GB * 3 / 10, true, 1), None);
+        let note = step("3", 0, false, 2).unwrap();
         assert_eq!((note.added as i64, note.holds as i64), (GB * 6 / 10, GB * 6 / 10));
         assert_eq!(note.places, vec![("u/arc".to_string(), note.added)]);
-        assert_eq!(step("3", GB / 5, false, 2), None);
-        assert!(step("4", 0, true, 3).is_some());
+        assert_eq!(step("4", GB / 5, false, 3), None);
         // Written and deleted again: nothing to say.
-        assert_eq!(step("5", GB / 5, true, 4).map(|n| n.added as i64), Some(GB / 5));
         l.apply(vec![files("u/arc", GB), files("u/arc", -GB)], false, 5);
-        assert_eq!(l.end("a", "5", false, 5), None);
+        assert_eq!(l.end("a", "4", half, 5), None);
+    }
+
+    #[test]
+    fn alerts_follow_the_settings() {
+        let disk = |free: u64| Space { total: 1000 * GB as u64, free: free * GB as u64 };
+        let gb = GB as u64;
+        let default = Alerts::default();
+        assert_eq!(default.threshold(&disk(500), 0), Some(gb / 2));
+        assert_eq!(default.threshold(&disk(500), 50 * gb), Some(5 * gb));
+        assert_eq!(default.threshold(&disk(40), 50 * gb), Some(gb / 10));
+        let own = Alerts { every: Some(5 * gb), below: Some(Level::Percent(20.0)), off: false };
+        assert_eq!(own.threshold(&disk(800), 0), None);
+        assert_eq!(own.threshold(&disk(199), 90 * gb), Some(5 * gb));
+        assert_eq!(own.threshold(&disk(10), 0), Some(5 * gb));
+        let size = Alerts { below: Some(Level::Bytes(100 * gb)), ..Alerts::default() };
+        assert_eq!((size.threshold(&disk(100), 0), size.threshold(&disk(99), 0)), (None, Some(gb / 2)));
+        assert_eq!(Alerts { off: true, ..own }.threshold(&disk(1), 0), None);
+
+        assert_eq!(parse_size("1gb"), Ok(gb));
+        assert_eq!(parse_size("1.5 GB"), Ok(gb * 3 / 2));
+        assert_eq!(parse_size("500M"), Ok(gb / 2));
+        assert_eq!(parse_level("20%"), Ok(Level::Percent(20.0)));
+        assert_eq!(parse_level("100gb"), Ok(Level::Bytes(100 * gb)));
+        assert!(["", "gb", "5", "0gb", "-1gb", "5kb", "nangb"].iter().all(|t| parse_size(t).is_err()));
+        assert!(["0%", "101%", "x%", "nan%", "20"].iter().all(|t| parse_level(t).is_err()));
     }
 
     #[test]
@@ -495,26 +541,63 @@ mod sessions {
 
     #[test]
     fn setup_only_touches_its_own_hooks() {
-        let text = json!({"model": "x", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}, "z": 1}).to_string();
-        let before: Map<String, Value> = serde_json::from_str(&text).unwrap();
-        let mut s = before.clone();
-        edit_settings(&mut s, "/a b/dsk", true).unwrap();
-        let once = s.clone();
-        assert_eq!(s["hooks"]["Stop"].as_array().unwrap().len(), 2);
-        assert_eq!(s["hooks"]["PreToolUse"][0]["matcher"], "Bash");
-        edit_settings(&mut s, "/a b/dsk", true).unwrap();
-        assert_eq!(s, once);
-        edit_settings(&mut s, "/a b/dsk", false).unwrap();
-        assert_eq!(serde_json::to_string(&s).unwrap(), serde_json::to_string(&before).unwrap());
-        let mut odd: Map<String, Value> = serde_json::from_str(r#"{"hooks": []}"#).unwrap();
-        assert!(edit_settings(&mut odd, "dsk", true).is_err());
+        // Four spaces, an unusual order and an empty event, all to be kept.
+        let before = "{\n    \"z\": 1,\n    \"hooks\": {\n        \"Odd\": [],\n        \"Stop\": [\n            {\n                \"hooks\": [\n                    {\n                        \"command\": \"mine\"\n                    }\n                ]\n            }\n        ]\n    },\n    \"a\": 2\n}\n";
+        for agent in [Agent::Claude, Agent::Codex] {
+            let edit = |old: &str, install| rewrite(old, |f| edit_shared(f, "/a b/dsk", agent, install)).unwrap();
+            let once = edit(before, true);
+            let file: Map<String, Value> = serde_json::from_str(&once).unwrap();
+            // Ours goes last: Codex remembers approvals by position.
+            assert_eq!(file["hooks"]["Stop"][0]["hooks"][0]["command"], "mine");
+            assert_eq!(file["hooks"]["Stop"][1]["hooks"][0]["command"], format!("'/a b/dsk' hook {} 2>/dev/null || true", agent.id()));
+            assert_eq!(edit(&once, true), once);
+            assert_eq!(edit(&once, false), before);
+        }
+        assert!(rewrite(r#"{"hooks": []}"#, |f| edit_shared(f, "dsk", Agent::Claude, true)).is_err());
+
+        let other = json!({"lint": {"enabled": false}}).to_string();
+        let both = rewrite(&other, |f| Ok(edit_antigravity(f, "/dsk", true))).unwrap();
+        let file: Map<String, Value> = serde_json::from_str(&both).unwrap();
+        assert_eq!(file["lint"]["enabled"], false);
+        assert_eq!(file["dsk"]["PreToolUse"][0]["matcher"], "run_command");
+        assert_eq!(file["dsk"]["PreInvocation"][0]["type"], "command");
+        let after: Value = serde_json::from_str(&rewrite(&both, |f| Ok(edit_antigravity(f, "/dsk", false))).unwrap()).unwrap();
+        assert_eq!(after.to_string(), other);
+    }
+
+    #[test]
+    fn hooks_understand_each_agent() {
+        let codex = json!({"session_id": "s", "cwd": "/w", "hook_event_name": "PreToolUse", "model": "m", "turn_id": "t",
+            "transcript_path": null, "tool_name": "Bash", "tool_use_id": "u", "tool_input": {"command": "make"}});
+        let call = parse(Agent::Codex, &codex.to_string()).unwrap();
+        assert_eq!(call.event, Event::Begin { action: "u".into(), command: "make".into(), dir: "/w".into() });
+
+        let agy = |event: &str, more: Value| {
+            let mut input = json!({"conversationId": "sub", "rootConversationId": "root", "workspacePaths": ["/w"], "cwd": "/w",
+                "artifactDirectoryPath": "/brain/sub", "hookEventName": event, "stepIdx": 5});
+            input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            parse(Agent::Antigravity, &input.to_string()).unwrap()
+        };
+        let tool = json!({"toolCall": {"id": "", "name": "run_command", "args": {"CommandLine": "make", "Cwd": "/x"}}});
+        let call = agy("PreToolUse", tool.clone());
+        assert_eq!(call.session, "root");
+        assert_eq!(call.event, Event::Begin { action: "sub:5".into(), command: "make".into(), dir: "/x".into() });
+        assert_eq!(agy("PostToolUse", tool).event, Event::End { action: "sub:5".into() });
+        assert_eq!(agy("PreInvocation", json!({"invocationNum": 0})).event, Event::Listening);
+        assert_eq!(agy("Stop", json!({"fullyIdle": true})).event, Event::Other);
+        assert_eq!(agy("Stop", json!({"fullyIdle": false, "rootConversationId": "sub"})).event, Event::Stop { background: true });
+
+        // Silence must never read as a decision about the command.
+        assert_eq!(answer(Agent::Antigravity, "PreToolUse", None).as_deref(), Some("{}"));
+        assert!([Agent::Claude, Agent::Codex, Agent::Pi].into_iter().all(|a| answer(a, "PreToolUse", None).is_none()));
+        assert_eq!(answer(Agent::Pi, "PostToolUse", Some("hi".into())).as_deref(), Some("hi"));
     }
 
     #[test]
     fn commands_name_the_folders_they_write_to() {
         let dir = super::Dir::new("targets");
         let home = dir.0.join("home");
-        for d in ["home/code/one/.git", "home/code/two/.git", "home/Downloads", "home/plain"] {
+        for d in ["home/code/one/.git", "home/code/two/.git", "home/Downloads", "home/plain", "home/.cargo", "home/.npm", "home/Library/Caches/ms-playwright"] {
             std::fs::create_dir_all(dir.0.join(d)).unwrap();
         }
         let base = crate::hook::on_volume(&home).unwrap();
@@ -526,6 +609,9 @@ mod sessions {
         };
         let p = |path: &str, exact| (path.to_string(), exact);
         assert_eq!(named("cd ../two && make"), [p("code/two", false)]);
+        assert_eq!(named("RUSTFLAGS=x cargo build && echo done"), [p(".cargo", false)]);
+        assert_eq!(named("cd x; npx -y playwright install"), [p(".npm", false), p("Library/Caches/ms-playwright", false)]);
+        assert_eq!(named("grep cargo Cargo.toml | wc"), []);
         assert_eq!(named("du -sh ~/code/"), [p("code", true)]);
         assert_eq!(named("curl https://x.y/z -o $HOME/Downloads/z.iso"), [p("Downloads", true), p("Downloads/z.iso", false)]);
         assert_eq!(named("git clone git@h:a/b ~/plain/new/deep; ls $X/y"), [p("code/one", true), p("code/one/git@h:a", false), p("plain", true), p("plain/new", false)]);

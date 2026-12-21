@@ -21,7 +21,8 @@ pub enum Request {
     /// From agent hooks. Paths in these are relative to the volume.
     Seen { who: Who },
     Begin { who: Who, action: String, targets: Vec<Target> },
-    End { session: String, action: String },
+    /// `note`: whether the agent can be told something now.
+    End { session: String, action: String, note: bool },
     Idle { session: String, background: bool },
 }
 

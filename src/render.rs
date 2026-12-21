@@ -162,19 +162,29 @@ pub fn session(s: &Session) {
     }
 }
 
+/// How much of the ids to show so that each still names one session. Ids that
+/// begin with the time look alike for longer.
+fn short_id(all: &[Session]) -> usize {
+    let mut ids: Vec<&str> = all.iter().map(|s| s.id.as_str()).collect();
+    ids.sort_unstable();
+    let common = |w: &[&str]| w[0].chars().zip(w[1].chars()).take_while(|(a, b)| a == b).count();
+    ids.windows(2).map(|w| common(w) + 1).max().unwrap_or(0).max(8)
+}
+
 pub fn agents(a: Agents, limit: usize) {
     let now = sys::now();
     let mut all = a.sessions;
     if all.is_empty() {
-        println!("no agent sessions recorded yet; `dsk setup` adds the Claude Code hooks");
+        println!("no agent sessions recorded yet; `dsk setup` adds the hooks");
         return;
     }
     all.sort_by_key(|s| std::cmp::Reverse((s.holds, s.unsure)));
-    println!("{}", dim(&format!("{:>9}  {:>9}  {:>7}  {:<8}  FOLDER", "HOLDS", "UNSURE", "ACTIVE", "SESSION")));
+    let width = short_id(&all);
+    println!("{}", dim(&format!("{:>9}  {:>9}  {:>7}  {:<11}  {:<width$}  FOLDER", "HOLDS", "UNSURE", "ACTIVE", "AGENT", "SESSION")));
     for s in all.iter().take(limit) {
         let active = if s.running { "now".into() } else { age(now - s.seen) };
-        let id: String = s.id.chars().take(8).collect();
-        println!("{:>9}  {}  {active:>7}  {id:<8}  {}", size(s.holds), dim(&format!("{:>9}", size(s.unsure))), nice(&s.cwd));
+        let id: String = s.id.chars().take(width).collect();
+        println!("{:>9}  {}  {active:>7}  {:<11}  {id:<width$}  {}", size(s.holds), dim(&format!("{:>9}", size(s.unsure))), s.agent, nice(&s.cwd));
     }
     let holds = all.iter().map(|s| s.holds).sum();
     println!("{} held by {} sessions; `dsk session <id>` shows where", bold(&size(holds)), all.len());

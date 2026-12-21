@@ -1,4 +1,5 @@
 mod account;
+mod alerts;
 mod client;
 mod daemon;
 mod error;
@@ -10,6 +11,7 @@ mod ledger;
 mod proto;
 mod render;
 mod scan;
+mod setup;
 mod spread;
 mod store;
 mod sys;
@@ -17,7 +19,7 @@ mod sys;
 mod tests;
 
 use clap::{Parser, Subcommand};
-use error::Result;
+use error::{Context, Result};
 use proto::{Request, Response};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -76,7 +78,7 @@ enum Command {
     },
     /// What an agent session added to the disk and has not cleaned up
     Session {
-        /// Session id or the start of it; inside Claude Code, the current one
+        /// Session id or the start of it; agents can leave it out
         id: Option<String>,
     },
     /// Every agent session, by how much space it still holds
@@ -84,8 +86,26 @@ enum Command {
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
     },
-    /// Track Claude Code sessions, by adding hooks to its settings
+    /// When agents are told about the space they added
+    Alerts {
+        /// Tell them each time a session adds this much: 1gb, 500mb
+        #[arg(long, value_name = "SIZE", value_parser = alerts::parse_size)]
+        every: Option<u64>,
+        /// Stay silent while more than this is free: 20%, 100gb
+        #[arg(long, value_name = "LEVEL", value_parser = alerts::parse_level)]
+        below: Option<alerts::Level>,
+        /// Never tell them
+        #[arg(long, conflicts_with_all = ["every", "below"])]
+        off: bool,
+        /// Go back to the defaults first
+        #[arg(long)]
+        reset: bool,
+    },
+    /// Track agent sessions, by adding hooks to the agents on this Mac
     Setup {
+        /// Only these agents, instead of all
+        #[arg(value_enum)]
+        agents: Vec<hook::Agent>,
         /// Take the hooks out again
         #[arg(long)]
         remove: bool,
@@ -93,8 +113,8 @@ enum Command {
     /// Called by agent hooks
     #[command(hide = true)]
     Hook {
-        #[arg(value_parser = ["claude"])]
-        agent: String,
+        #[arg(value_enum)]
+        agent: hook::Agent,
     },
     /// Where every byte of the disk is, including what no file scan can see
     Why,
@@ -149,6 +169,28 @@ fn attach_depth(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
     })
 }
 
+/// Changes only what was asked for, then shows the result.
+fn set_alerts(every: Option<u64>, below: Option<alerts::Level>, off: bool, reset: bool, json: bool) -> Result<()> {
+    let paths = daemon::Paths::from_env();
+    let old = alerts::Alerts::load(&paths.alerts());
+    let mut new = if reset { alerts::Alerts::default() } else { old? };
+    new.every = every.or(new.every);
+    new.below = below.or(new.below);
+    if off || every.is_some() || below.is_some() {
+        new.off = off;
+    }
+    if off || reset || every.is_some() || below.is_some() {
+        std::fs::create_dir_all(&paths.dir).context("creating the state directory")?;
+        new.save(&paths.alerts())?;
+    }
+    if json {
+        println!("{}", serde_json::to_string(&new)?);
+    } else {
+        println!("{}", new.describe(&sys::space(Path::new(daemon::VOLUME)).context("reading free space")?));
+    }
+    Ok(())
+}
+
 fn main() -> std::process::ExitCode {
     build_time();
     match run(Cli::parse_from(attach_depth(std::env::args_os()))) {
@@ -174,10 +216,11 @@ fn run(cli: Cli) -> Result<()> {
     let response = match (cli.command, &cli.path) {
         (Some(Command::Daemon), _) => return daemon::run(),
         (Some(Command::Stop), _) => return client::stop(),
-        (Some(Command::Hook { .. }), _) => return hook::run(),
-        (Some(Command::Setup { remove }), _) => return hook::setup(!remove),
+        (Some(Command::Hook { agent }), _) => return hook::run(agent),
+        (Some(Command::Setup { agents, remove }), _) => return setup::run(&agents, !remove),
+        (Some(Command::Alerts { every, below, off, reset }), _) => return set_alerts(every, below, off, reset, cli.json),
         (Some(Command::Session { id }), _) => {
-            let id = id.or_else(|| std::env::var("CLAUDE_CODE_SESSION_ID").ok());
+            let id = id.or_else(hook::Agent::current_session);
             let id = id.ok_or_else(|| error::Error::Usage("which session? `dsk agents` lists them".into()))?;
             ask(Request::Session { id })
         }
