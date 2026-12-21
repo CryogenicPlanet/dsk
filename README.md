@@ -170,7 +170,6 @@ To race them yourself with [hyperfine](https://github.com/sharkdp/hyperfine), ru
 
 ```sh
 ./demo.sh                 # the whole disk, about 7 minutes a race for 9 million files
-./demo.sh live ~/code     # all at the same time, with stopwatches
 ./demo.sh warm ~/code     # from the index
 ./demo.sh cold ~/code     # straight from disk
 ```

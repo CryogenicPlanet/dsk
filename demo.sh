@@ -5,7 +5,6 @@
 #   ./demo.sh warm  [folder]   dsk answers from its index, as it normally does
 #   ./demo.sh write [folder]   a file is written before every run, and dsk still has to count it
 #   ./demo.sh       [folder]   all three on one folder
-#   ./demo.sh live  [folder]   one race with all of them running at the same time, and a stopwatch for each
 #
 # find and du can take minutes to read a whole disk, so everything runs once there, and 5 times on a folder.
 # RUNS=3 changes that.
@@ -16,7 +15,7 @@
 set -euo pipefail
 
 modes="cold warm write"
-case "${1:-}" in cold | warm | write | live) modes=$1; shift ;; esac
+case "${1:-}" in cold | warm | write) modes=$1; shift ;; esac
 disk=/System/Volumes/Data
 dir="$(cd "${1:-$disk}" && pwd)"
 [ "$dir" = / ] && dir=$disk
@@ -48,36 +47,6 @@ race() {
   hyperfine -N "${unit[@]}" --runs "$runs" -n "find" "sh -c 'find -x . -type f -size +100M || :'" \
     -n "du" "sh -c 'du -shx . || :'" "$@"
 }
-# Runs find, du and dsk at the same time. They slow each other down, so quote times from the other races.
-live() {
-  perl -MTime::HiRes=time,sleep -e '
-    $| = 1;
-    my @racers = (["find", "find -x . -type f -size +100M"], ["du", "du -shx ."], ["dsk", "dsk ls ."]);
-    my ($start, %name, %took) = (time);
-    for (@racers) {
-      my $pid = fork // die "cannot fork";
-      if (!$pid) { open STDOUT, ">", "/dev/null"; open STDERR, ">", "/dev/null"; exec "sh", "-c", $_->[1]; exit 127; }
-      $name{$pid} = $_->[0];
-    }
-    my $shown = 0;
-    while (1) {
-      while ((my $pid = waitpid -1, 1) > 0) {
-        $took{$name{$pid}} = time - $start;
-        die "$name{$pid} did not run\n" if $? >> 8 == 127 or ($? and $name{$pid} eq "dsk");
-      }
-      my $done = keys %took == @racers;
-      if (-t STDOUT or $done) {
-        print "\e[", scalar @racers, "A" if $shown++;
-        for (map { $_->[0] } @racers) {
-          my $t = $took{$_};
-          printf "\e[2K  \e[1m%-5s\e[0m %s%10.3f s\e[0m\n", $_, defined $t ? "\e[1;32m" : "\e[2m", $t // time - $start;
-        }
-      }
-      last if $done;
-      sleep 0.03;
-    }
-  '
-}
 title() { printf '\n\033[1m%s\033[0m\n\n' "$*"; }
 
 for wait in $(seq 1 90); do
@@ -105,10 +74,6 @@ for mode in $modes; do
     warm)
       title "Warm: from the index"
       race --warmup "$warmup" -n "dsk" "dsk ls ."
-      ;;
-    live)
-      title "All at the same time"
-      live
       ;;
     write)
       title "Right after writing a file"
