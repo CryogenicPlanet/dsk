@@ -1,7 +1,8 @@
 # dsk
 
-`dsk` shows where your Mac's disk space went, and which AI agent used it. Answers take about 10 milliseconds,
-even for a folder with millions of files.
+`dsk` shows where your Mac's disk space went, and which AI agent used it. It's
+[over 4,000x faster than `du`](#full-benchmark): asked about a whole disk with 9.4 million files, `du` took 3.2 minutes
+and `dsk` took 0.045 seconds.
 
 - **Fast.** `du` reads every file each time you ask. `dsk` reads your disk once, then keeps up with changes.
 - **Right about copies.** On APFS, copies can share space. `dsk` counts shared space once, and tells you what you'd
