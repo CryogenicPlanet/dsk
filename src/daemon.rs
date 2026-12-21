@@ -7,7 +7,7 @@ use crate::events::{self, Inbox, Watcher};
 use crate::history::History;
 use crate::index::{Index, Lookup, NONE, NodeId, ROOT, UNREADABLE};
 use crate::ledger::{self, Ledger};
-use crate::proto::{Agents, Branch, Change, FileRow, Files, Grow, List, Note, Phase, Place, Request, Response, Row, Session, Status, Tree};
+use crate::proto::{Agents, Branch, Change, FileRow, Files, Grow, Heavy, List, Note, Phase, Place, Request, Response, Row, Session, Status, Tree};
 use crate::scan::{self, Listing, Progress, Root};
 use crate::spread::spread;
 use crate::store::{self, JournalId};
@@ -352,8 +352,10 @@ impl Engine {
         let changes = std::mem::take(&mut live.index.history.uncredited);
         if !changes.is_empty() {
             let mut ledger = lock(&self.ledger);
-            let changes = changes.into_iter().flat_map(|c| split_new_tree(&live.index, &ledger, c)).collect();
-            ledger.apply(changes, !live.replayed, sys::now());
+            for c in changes {
+                let parts = if ledger.is_moving(&c) { vec![c] } else { split_new_tree(&live.index, &ledger, c) };
+                ledger.apply(parts, !live.replayed, sys::now());
+            }
         }
     }
 
@@ -435,7 +437,15 @@ impl Engine {
         }
         if let Some(live) = lock(&self.live).as_mut() {
             live.in_flight.clear();
-            live.replayed |= history_done;
+            if history_done && !live.replayed {
+                live.replayed = true;
+                let index = &live.index;
+                lock(&self.ledger).check(|path, tree| match index.lookup(path.as_bytes(), |_| None) {
+                    Lookup::Found(id) if tree => index.fresh_below(id),
+                    Lookup::Found(id) => index.own[id as usize].fresh,
+                    Lookup::Above(_) => 0,
+                });
+            }
             live.index.event_id = live.index.event_id.max(event_id);
         }
     }
@@ -560,6 +570,11 @@ impl Engine {
                 }
                 continue;
             }
+            // Without Full Disk Access, macOS hides folders that an earlier
+            // daemon could read. What is known about them is still right.
+            if listing.error == Some(libc::EPERM) && live.index.flags[id as usize] & UNREADABLE == 0 {
+                continue;
+            }
             if listing.hot {
                 live.recheck_later(id);
             } else {
@@ -610,13 +625,14 @@ impl Engine {
                 self.inbox.wake();
                 return Ok(Response::Ok);
             }
-            // Before the marker wait: these come before every command.
             Request::Seen { who } => {
                 lock(&self.ledger).seen(&who, sys::now());
                 return Ok(Response::Ok);
             }
-            Request::Begin { who, action, targets } => {
-                lock(&self.ledger).begin(&who, &action, targets, sys::now());
+            Request::Begin { who, action, targets, background } => {
+                // Whatever changed before the command is not its doing.
+                self.read_changes(&ledger::scopes_of(&who, &targets));
+                lock(&self.ledger).begin(&who, &action, targets, background, sys::now());
                 return Ok(Response::Ok);
             }
             Request::Idle { session, background } => {
@@ -640,7 +656,7 @@ impl Engine {
         };
         live.last_question = Instant::now();
         let scope = match &request {
-            Request::List { path, .. } | Request::Tree { path, .. } | Request::Grow { path, .. } | Request::Files { path, .. } => {
+            Request::List { path, .. } | Request::Tree { path, .. } | Request::Grow { path, .. } | Request::Files { path, .. } | Request::Heavy { path, .. } => {
                 self.relative(path)?
             }
             _ => b"",
@@ -649,7 +665,7 @@ impl Engine {
         let catching_up = !self.inbox.lock().history_done;
         Ok(match request {
             Request::Status => Response::Status(self.status(live, catching_up)),
-            Request::List { .. } | Request::Tree { .. } => {
+            Request::List { .. } | Request::Tree { .. } | Request::Heavy { .. } => {
                 let id = self.find(live, folder(&request).unwrap_or_default())?;
                 View::new(&mut live.index, "")
                     .and_then(|v| v.answer(id, &request, catching_up))
@@ -662,14 +678,19 @@ impl Engine {
         })
     }
 
+    /// Brings these folders up to date and credits what changed in them.
+    fn read_changes(&self, scopes: &[String]) {
+        self.receive_all_changes();
+        if let Some(live) = lock(&self.live).as_mut() {
+            scopes.iter().for_each(|scope| self.refresh(live, scope.as_bytes()));
+        }
+    }
+
     /// A command ended: reads the folders it most likely changed, so the
     /// growth is credited to it, and says so if the agent should hear about it.
     fn end(&self, session: &str, action: &str, note: bool) -> Response {
-        self.receive_all_changes();
-        if let Some(live) = lock(&self.live).as_mut() {
-            let scopes = lock(&self.ledger).get(session).map(|s| s.scopes(action)).unwrap_or_default();
-            scopes.iter().for_each(|scope| self.refresh(live, scope.as_bytes()));
-        }
+        let scopes = lock(&self.ledger).get(session).map(|s| s.scopes(action)).unwrap_or_default();
+        self.read_changes(&scopes);
         let space = sys::space(&self.volume_path()).ok();
         let alerts = alerts::read_or_default(&self.paths.alerts());
         let enough = |holds| space.as_ref().filter(|_| note).and_then(|s| alerts.threshold(s, holds));
@@ -854,7 +875,7 @@ fn split_new_tree(index: &Index, ledger: &Ledger, whole: ledger::Change) -> Vec<
         if let Lookup::Found(id) = index.lookup(path.as_bytes(), |_| None) {
             let bytes = (index.fresh_below(id) as i64).min(rest);
             rest -= bytes;
-            parts.push(ledger::Change { path, bytes, tree: true });
+            parts.push(ledger::Change { path, bytes, ..whole.clone() });
         }
     }
     parts.push(ledger::Change { bytes: rest, ..whole });
@@ -961,6 +982,24 @@ impl<'a> View<'a> {
         }
     }
 
+    fn heavy(&self, top: NodeId, limit: usize) -> Heavy {
+        let mut inside = vec![false; self.index.len()];
+        let mut found: Vec<(u64, NodeId)> = Vec::new();
+        // Parents come before their children.
+        for n in top..self.index.len() as NodeId {
+            let i = n as usize;
+            let up = self.index.parent[i];
+            inside[i] = !self.index.is_dead(n) && (n == top || (up != NONE && inside[up as usize]));
+            if inside[i] && self.index.own[i].alloc > 0 {
+                found.push((self.index.own[i].alloc, n));
+            }
+        }
+        found.sort_unstable_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+        let left_out = found.iter().skip(limit).map(|(bytes, _)| bytes).sum();
+        let folders = found.iter().take(limit).map(|(_, n)| self.row(*n).path).collect();
+        Heavy { path: self.row(top).path, folders, left_out }
+    }
+
     /// Up to `limit` children per folder, leaving out those below `floor`.
     fn branch(&self, id: NodeId, depth: usize, limit: usize, floor: u64) -> Branch {
         let (shown, rest): (Vec<_>, Vec<_>) = match depth {
@@ -983,6 +1022,7 @@ impl<'a> View<'a> {
                 let floor = (self.weight(id) / 200).max(1);
                 Some(Response::Tree(Tree { root: self.branch(id, *depth, *limit, floor), catching_up }))
             }
+            Request::Heavy { limit, .. } => Some(Response::Heavy(self.heavy(id, *limit))),
             _ => None,
         }
     }
@@ -991,7 +1031,7 @@ impl<'a> View<'a> {
 /// The folder a request can be answered for without the index.
 pub fn folder(request: &Request) -> Option<&str> {
     match request {
-        Request::List { path, .. } | Request::Tree { path, .. } => Some(path),
+        Request::List { path, .. } | Request::Tree { path, .. } | Request::Heavy { path, .. } => Some(path),
         _ => None,
     }
 }

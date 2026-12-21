@@ -216,7 +216,7 @@ fn save_and_load_round_trip() {
     d.file("a/x", 2);
     d.clone("a/x", "b/x");
     let mut i = d.scan();
-    i.history.record(b"a", 42, false, 1000);
+    i.history.record(b"a", 42, None, 1000);
     i.history.sample_free(99, 1000);
     let file = d.0.join("index.lz4");
     let before = everything(&mut i);
@@ -238,7 +238,7 @@ fn old_history_gets_coarser_but_keeps_its_total() {
     let mut h = History::default();
     let now = 100 * 86_400;
     for minute in 0..600 {
-        h.record(b"a", 1, false, now - 5 * 86_400 + minute * 60);
+        h.record(b"a", 1, None, now - 5 * 86_400 + minute * 60);
     }
     let before = h.changes.len();
     h.prune(now);
@@ -349,7 +349,7 @@ mod sessions {
     use crate::hook::{Agent, Event, answer, parse};
     use crate::setup::{edit_antigravity, edit_shared, rewrite};
     use crate::sys::Space;
-    use crate::ledger::{Change, Ledger, Target, Who};
+    use crate::ledger::{Change, Ledger, Reach, Target, Verdict, Who};
     use serde_json::{Map, Value, json};
 
     const GB: i64 = 1_000_000_000;
@@ -365,10 +365,11 @@ mod sessions {
         }
     }
     fn files(path: &str, bytes: i64) -> Change {
-        Change { path: path.into(), bytes, tree: false }
+        Change { path: path.into(), bytes, tree: false, ino: 0, moved: false }
     }
     fn folder(path: &str, bytes: i64) -> Change {
-        Change { path: path.into(), bytes, tree: true }
+        let ino = path.bytes().fold(7, |h: u64, b| h.wrapping_mul(31).wrapping_add(b.into()));
+        Change { path: path.into(), bytes, tree: true, ino, moved: false }
     }
     /// certain, likely, unsure
     fn sums(l: &Ledger, id: &str) -> (i64, i64, i64) {
@@ -379,8 +380,8 @@ mod sessions {
     #[test]
     fn space_goes_to_the_session_whose_place_it_is() {
         let mut l = Ledger::default();
-        l.begin(&who("a", "u/arc"), "1", vec![], 0);
-        l.begin(&who("b", "u/dsk"), "1", vec![], 0);
+        l.begin(&who("a", "u/arc"), "1", vec![], false, 0);
+        l.begin(&who("b", "u/dsk"), "1", vec![], false, 0);
         let changes = vec![folder("u/dsk/target", 3 * GB), files("private/tmp/a/x", GB), files("u/arc", GB), files("u/arcade", GB)];
         l.apply(changes, false, 1);
         assert_eq!(sums(&l, "a"), (GB, GB, GB));
@@ -388,23 +389,24 @@ mod sessions {
     }
 
     #[test]
-    fn a_shared_project_is_unsure_unless_one_is_running() {
+    fn a_shared_project_is_unsure() {
         let mut l = Ledger::default();
-        l.begin(&who("a", "u/dsk"), "1", vec![], 0);
+        l.begin(&who("a", "u/dsk"), "1", vec![], false, 0);
         l.seen(&who("b", "u/dsk"), 0);
         l.apply(vec![files("u/dsk", GB)], false, 1);
-        assert_eq!((sums(&l, "a"), sums(&l, "b")), ((0, GB, 0), (0, 0, 0)));
-        l.begin(&who("b", "u/dsk"), "1", vec![], 2);
+        assert_eq!((sums(&l, "a"), sums(&l, "b")), ((0, 0, GB), (0, 0, GB)));
+        // Once the other one's turn is over, it is clear again.
+        l.idle("b", false, 2);
         l.apply(vec![files("u/dsk", GB)], false, 3);
-        assert_eq!((sums(&l, "a"), sums(&l, "b")), ((0, GB, GB), (0, 0, GB)));
+        assert_eq!(sums(&l, "a"), (0, GB, GB));
     }
 
     #[test]
     fn naming_another_sessions_project_does_not_claim_it() {
         let mut l = Ledger::default();
         l.seen(&who("a", "u/arc"), 0);
-        let named = vec![Target { path: "u/arc".into(), exact: false }, Target { path: "u".into(), exact: true }];
-        l.begin(&who("b", "u/dsk"), "1", named, 0);
+        let named = vec![Target { path: "u/arc".into(), reach: Reach::Whole }, Target { path: "u".into(), reach: Reach::Loose }];
+        l.begin(&who("b", "u/dsk"), "1", named, false, 0);
         l.apply(vec![files("u/arc/target", GB), files("u", GB), files("u/other", GB)], false, 1);
         assert_eq!(sums(&l, "a"), (0, 0, GB));
         assert_eq!(sums(&l, "b"), (0, GB, 2 * GB));
@@ -413,23 +415,23 @@ mod sessions {
     #[test]
     fn an_agent_started_by_another_gets_the_credit() {
         let mut l = Ledger::default();
-        l.begin(&who("outer", "u/arc"), "1", vec![Target { path: "v/work".into(), exact: false }], 0);
+        l.begin(&who("outer", "u/arc"), "1", vec![Target { path: "v/work".into(), reach: Reach::Whole }], false, 0);
         for project in ["v/work", "u/arc"] {
             let id = format!("inner {project}");
-            l.begin(&Who { parent: Some("outer".into()), ..who(&id, project) }, "1", vec![], 1);
+            l.begin(&Who { parent: Some("outer".into()), ..who(&id, project) }, "1", vec![], false, 1);
             l.apply(vec![files(project, GB)], false, 2);
             assert_eq!((sums(&l, &id), sums(&l, "outer")), ((0, GB, 0), (0, 0, 0)));
             l.idle(&id, false, 3);
         }
         // Once it is done, the outer one is on its own again.
-        l.apply(vec![files("u/arc", GB)], false, 4);
+        l.apply(vec![files("u/arc", GB)], false, 10);
         assert_eq!(sums(&l, "outer"), (0, GB, 0));
     }
 
     #[test]
     fn changes_nobody_ran_a_command_for_are_nobodys() {
         let mut l = Ledger::default();
-        l.begin(&who("a", "u/arc"), "1", vec![], 0);
+        l.begin(&who("a", "u/arc"), "1", vec![], false, 0);
         l.end("a", "1", |_| None, 10);
         // Read a moment after the command ended, so still perhaps its doing.
         l.apply(vec![files("Users/x/.cargo/registry", GB)], false, 12);
@@ -443,7 +445,7 @@ mod sessions {
         l.apply(vec![files("u/arc", GB)], false, 64);
         assert_eq!(sums(&l, "a").1, GB);
         // Apps write to these all the time.
-        l.begin(&who("a", "u/arc"), "2", vec![], 100);
+        l.begin(&who("a", "u/arc"), "2", vec![], false, 100);
         l.apply(vec![files("Users/x/Library/Caches/Chrome", GB), files("Users/x/Library/pnpm/store", GB)], false, 101);
         assert_eq!(sums(&l, "a").2, 2 * GB);
     }
@@ -451,7 +453,7 @@ mod sessions {
     #[test]
     fn deleting_takes_it_off_whoever_added_it() {
         let mut l = Ledger::default();
-        l.begin(&who("a", "u/arc"), "1", vec![], 0);
+        l.begin(&who("a", "u/arc"), "1", vec![], false, 0);
         l.apply(vec![folder("u/arc/target", 3 * GB), files("u/arc/logs", GB)], false, 1);
         // Files deep inside a tree it added as a whole.
         l.apply(vec![files("u/arc/target/debug", -GB)], false, 2);
@@ -467,7 +469,7 @@ mod sessions {
     #[test]
     fn deleting_shrinks_what_was_unsure_higher_up() {
         let mut l = Ledger::default();
-        l.begin(&who("a", "u/arc"), "1", vec![], 0);
+        l.begin(&who("a", "u/arc"), "1", vec![], false, 0);
         l.apply(vec![folder("v/new", 3 * GB), folder("v/new/x", -GB)], false, 1);
         assert_eq!(sums(&l, "a").2, 2 * GB);
         assert_eq!(l.claimed_inside("u"), ["u/arc"]);
@@ -477,7 +479,7 @@ mod sessions {
     #[test]
     fn replayed_changes_only_take_away() {
         let mut l = Ledger::default();
-        l.begin(&who("a", "u/arc"), "1", vec![], 0);
+        l.begin(&who("a", "u/arc"), "1", vec![], false, 0);
         l.apply(vec![files("u/arc", 2 * GB)], false, 1);
         l.apply(vec![files("u/arc", GB), files("u/arc", -GB)], true, 2);
         assert_eq!(sums(&l, "a").1, GB);
@@ -488,7 +490,7 @@ mod sessions {
         let mut l = Ledger::default();
         let half = |_| Some(500_000_000);
         let mut step = |id: &str, bytes: i64, quiet: bool, at: i64| {
-            l.begin(&who("a", "u/arc"), id, vec![], at);
+            l.begin(&who("a", "u/arc"), id, vec![], false, at);
             l.apply(vec![files("u/arc", bytes)], false, at);
             l.end("a", id, |holds| half(holds).filter(|_| !quiet), at)
         };
@@ -532,7 +534,7 @@ mod sessions {
     #[test]
     fn the_ledger_survives_a_restart() {
         let mut l = Ledger::default();
-        l.begin(&who("abc-1", "u/arc"), "1", vec![], 0);
+        l.begin(&who("abc-1", "u/arc"), "1", vec![], false, 0);
         l.apply(vec![folder("u/arc/target", GB)], false, 1);
         let again: Ledger = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
         assert_eq!(sums(&again, "abc-1"), (0, GB, 0));
@@ -556,12 +558,12 @@ mod sessions {
         assert!(rewrite(r#"{"hooks": []}"#, |f| edit_shared(f, "dsk", Agent::Claude, true)).is_err());
 
         let other = json!({"lint": {"enabled": false}}).to_string();
-        let both = rewrite(&other, |f| Ok(edit_antigravity(f, "/dsk", true))).unwrap();
+        let both = rewrite(&other, |f| edit_antigravity(f, "/dsk", true)).unwrap();
         let file: Map<String, Value> = serde_json::from_str(&both).unwrap();
         assert_eq!(file["lint"]["enabled"], false);
         assert_eq!(file["dsk"]["PreToolUse"][0]["matcher"], "run_command");
         assert_eq!(file["dsk"]["PreInvocation"][0]["type"], "command");
-        let after: Value = serde_json::from_str(&rewrite(&both, |f| Ok(edit_antigravity(f, "/dsk", false))).unwrap()).unwrap();
+        let after: Value = serde_json::from_str(&rewrite(&both, |f| edit_antigravity(f, "/dsk", false)).unwrap()).unwrap();
         assert_eq!(after.to_string(), other);
     }
 
@@ -570,7 +572,7 @@ mod sessions {
         let codex = json!({"session_id": "s", "cwd": "/w", "hook_event_name": "PreToolUse", "model": "m", "turn_id": "t",
             "transcript_path": null, "tool_name": "Bash", "tool_use_id": "u", "tool_input": {"command": "make"}});
         let call = parse(Agent::Codex, &codex.to_string()).unwrap();
-        assert_eq!(call.event, Event::Begin { action: "u".into(), command: "make".into(), dir: "/w".into() });
+        assert_eq!(call.event, Event::Begin { action: "u".into(), command: "make".into(), dir: "/w".into(), background: false });
 
         let agy = |event: &str, more: Value| {
             let mut input = json!({"conversationId": "sub", "rootConversationId": "root", "workspacePaths": ["/w"], "cwd": "/w",
@@ -581,7 +583,7 @@ mod sessions {
         let tool = json!({"toolCall": {"id": "", "name": "run_command", "args": {"CommandLine": "make", "Cwd": "/x"}}});
         let call = agy("PreToolUse", tool.clone());
         assert_eq!(call.session, "root");
-        assert_eq!(call.event, Event::Begin { action: "sub:5".into(), command: "make".into(), dir: "/x".into() });
+        assert_eq!(call.event, Event::Begin { action: "sub:5".into(), command: "make".into(), dir: "/x".into(), background: false });
         assert_eq!(agy("PostToolUse", tool).event, Event::End { action: "sub:5".into() });
         assert_eq!(agy("PreInvocation", json!({"invocationNum": 0})).event, Event::Listening);
         assert_eq!(agy("Stop", json!({"fullyIdle": true})).event, Event::Other);
@@ -594,26 +596,388 @@ mod sessions {
     }
 
     #[test]
-    fn commands_name_the_folders_they_write_to() {
+    fn commands_claim_only_what_they_may_write_to() {
         let dir = super::Dir::new("targets");
         let home = dir.0.join("home");
-        for d in ["home/code/one/.git", "home/code/two/.git", "home/Downloads", "home/plain", "home/.cargo", "home/.npm", "home/Library/Caches/ms-playwright"] {
-            std::fs::create_dir_all(dir.0.join(d)).unwrap();
+        for d in ["code/one/.git", "code/two/.git", "Downloads", "Pictures", "plain", ".cargo", ".npm", "Library/Caches/ms-playwright"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
         }
+        std::os::unix::fs::symlink(home.join("Downloads"), home.join("link")).unwrap();
         let base = crate::hook::on_volume(&home).unwrap();
-        let named = |command: &str| -> Vec<(String, bool)> {
-            crate::hook::targets(command, &home.join("code/one"), &home)
-                .into_iter()
-                .map(|t| (t.path.strip_prefix(&base).unwrap().trim_start_matches('/').to_string(), t.exact))
-                .collect()
+        let short = |targets: Vec<Target>| -> Vec<(String, Reach)> {
+            targets.into_iter().map(|t| (t.path.strip_prefix(&base).unwrap_or(&t.path).trim_start_matches('/').to_string(), t.reach)).collect()
         };
-        let p = |path: &str, exact| (path.to_string(), exact);
-        assert_eq!(named("cd ../two && make"), [p("code/two", false)]);
-        assert_eq!(named("RUSTFLAGS=x cargo build && echo done"), [p(".cargo", false)]);
-        assert_eq!(named("cd x; npx -y playwright install"), [p(".npm", false), p("Library/Caches/ms-playwright", false)]);
-        assert_eq!(named("grep cargo Cargo.toml | wc"), []);
-        assert_eq!(named("du -sh ~/code/"), [p("code", true)]);
-        assert_eq!(named("curl https://x.y/z -o $HOME/Downloads/z.iso"), [p("Downloads", true), p("Downloads/z.iso", false)]);
-        assert_eq!(named("git clone git@h:a/b ~/plain/new/deep; ls $X/y"), [p("code/one", true), p("code/one/git@h:a", false), p("plain", true), p("plain/new", false)]);
+        let read = |command: &str| crate::hook::reading(command, &home.join("code/one"), &home);
+        let writes = |command: &str| short(read(command).writes);
+        let mentions = |command: &str| short(read(command).mentions);
+        let p = |path: &str, reach| (path.to_string(), reach);
+        use Reach::{Cache, Loose, Whole};
+        assert_eq!(writes("cd ../two && make"), [p("code/two", Whole)]);
+        assert_eq!(writes("cd ../two; tar xf a.tar -C ./out"), [p("code/two", Whole), p("code/two", Loose), p("code/two/out", Whole)]);
+        assert_eq!(writes("RUSTFLAGS=x cargo build && echo done"), [p(".cargo", Cache)]);
+        assert_eq!(writes("cd ..; npx -y playwright install"), [p(".npm", Cache), p("Library/Caches/ms-playwright", Cache)]);
+        assert_eq!(writes("curl https://x.y/z -o $HOME/Downloads/z.iso"), [p("Downloads", Loose), p("Downloads/z.iso", Whole)]);
+        assert_eq!(writes("git clone x ~/plain/new/deep; ls $X/y"), [p("plain/new", Whole)]);
+        // Looking at a folder does not make what is in it yours.
+        for command in ["grep cargo Cargo.toml | wc", "ls -la ~/plain ~/Pictures", "du -sh /System/Volumes/Data / /private ~", "cd ~", "cd ~/link", "cd /private/tmp", "cat <<'E' > x\n~/plain/quoted/text\nE"] {
+            assert_eq!(writes(command), [], "{command}");
+        }
+        assert_eq!(mentions("ls ~/plain ~/Pictures ~/pictures ~/link ~/code"), [p("plain", Whole), p("Pictures", Loose), p("Downloads", Loose), p("code", Loose)]);
+        let project = |d: &str| crate::hook::project(&home.join(d), &home).map(|p| p.strip_prefix(&base).unwrap().trim_start_matches('/').to_string());
+        assert_eq!(project("code/one"), Some("code/one".into()));
+        for d in ["", "code", "Downloads", "link", "Pictures", ".cargo", "/", "/System/Volumes/Data", "/private", "/private/var/vm", "/Library", "/Users"] {
+            assert_eq!(project(d), None, "{d}");
+        }
+    }
+
+    #[test]
+    fn a_place_others_use_is_unsure_while_others_run() {
+        let loose = || vec![Target { path: "private/tmp".into(), reach: Reach::Loose }];
+        let mut l = Ledger::default();
+        l.begin(&who("a", "u/arc"), "1", loose(), false, 0);
+        l.apply(vec![files("private/tmp", GB)], false, 1);
+        assert_eq!(sums(&l, "a"), (0, GB, 0));
+        l.begin(&who("b", "u/dsk"), "1", vec![], false, 2);
+        l.apply(vec![files("private/tmp", GB)], false, 3);
+        assert_eq!((sums(&l, "a"), sums(&l, "b")), ((0, GB, GB), (0, 0, GB)));
+        // Having just ended counts as much as still running.
+        l.end("a", "1", |_| None, 4);
+        l.begin(&who("b", "u/dsk"), "2", loose(), false, 4);
+        l.apply(vec![files("private/tmp", GB)], false, 5);
+        assert_eq!((sums(&l, "a"), sums(&l, "b")), ((0, GB, 2 * GB), (0, 0, 2 * GB)));
+        // Apps write to their folders whatever a command names.
+        let mut l = Ledger::default();
+        let library = vec![Target { path: "Users/x/Library/Caches/com.spotify.client".into(), reach: Reach::Whole }];
+        l.begin(&who("a", "u/arc"), "1", library, false, 0);
+        l.apply(vec![files("Users/x/Library/Caches/com.spotify.client/Data", GB)], false, 1);
+        assert_eq!(sums(&l, "a"), (0, 0, 0));
+    }
+
+    #[test]
+    fn between_commands_its_project_is_only_perhaps_its_doing() {
+        let mut l = Ledger::default();
+        l.begin(&who("a", "u/arc"), "1", vec![], false, 0);
+        l.end("a", "1", |_| None, 1);
+        l.apply(vec![files("u/arc", GB)], false, 60);
+        assert_eq!(sums(&l, "a"), (0, 0, GB));
+        l.begin(&who("a", "u/arc"), "2", vec![], true, 61);
+        l.end("a", "2", |_| None, 62);
+        l.apply(vec![files("u/arc", GB)], false, 120);
+        assert_eq!(sums(&l, "a"), (0, GB, GB));
+    }
+
+    #[test]
+    fn a_parent_that_keeps_working_is_not_just_waiting() {
+        let child = || Who { parent: Some("outer".into()), ..who("inner", "u/arc") };
+        let mut l = Ledger::default();
+        // Started the child in the background, then went on in the same place.
+        l.begin(&who("outer", "u/arc"), "1", vec![], true, 0);
+        l.end("outer", "1", |_| None, 1);
+        l.begin(&child(), "1", vec![], false, 2);
+        l.begin(&who("outer", "u/arc"), "2", vec![], false, 3);
+        l.apply(vec![files("u/arc", GB)], false, 4);
+        assert_eq!((sums(&l, "outer"), sums(&l, "inner")), ((0, 0, GB), (0, 0, GB)));
+        // A child working in its parent's scratch folder owns its output.
+        let mut l = Ledger::default();
+        l.begin(&who("outer", "u/arc"), "1", vec![], false, 0);
+        l.begin(&Who { project: Some("private/tmp/outer/work".into()), ..child() }, "1", vec![], false, 1);
+        l.apply(vec![files("private/tmp/outer/work/out", GB)], false, 2);
+        assert_eq!((sums(&l, "outer"), sums(&l, "inner")), ((0, 0, 0), (0, GB, 0)));
+        // Two sessions with the same scratch folder.
+        let mut l = Ledger::default();
+        for id in ["x", "y"] {
+            l.begin(&Who { scratch: Some("private/tmp/both".into()), ..who(id, "u/arc") }, "1", vec![], false, 0);
+        }
+        assert!(matches!(l.judge("private/tmp/both/f", 1), Verdict::Shared(ids) if ids.len() == 2));
+    }
+
+    #[test]
+    fn renaming_adds_nothing_and_takes_the_space_along() {
+        let half = |_| Some(500_000_000);
+        let to = |from: &Change, path: &str, moved| Change { path: path.into(), bytes: -from.bytes, moved, ..from.clone() };
+        let mut l = Ledger::default();
+        l.begin(&who("a", "u/arc"), "1", vec![], false, 0);
+        // Someone's older folder.
+        let gone = folder("u/arc/dataset", -5 * GB);
+        l.apply(vec![gone.clone(), to(&gone, "u/arc/data", false)], false, 1);
+        assert_eq!((sums(&l, "a"), l.end("a", "1", half, 1)), ((0, 0, 0), None));
+        // Its own, seen in either order.
+        l.apply(vec![folder("u/arc/new", 3 * GB)], false, 2);
+        assert!(l.end("a", "1", half, 2).is_some());
+        let gone = folder("u/arc/new", -3 * GB);
+        l.apply(vec![gone.clone(), to(&gone, "v/kept", false)], false, 3);
+        assert_eq!((sums(&l, "a"), l.get("a").unwrap().added as i64), ((0, 3 * GB, 0), 3 * GB));
+        let gone = Change { path: "v/kept".into(), ..gone };
+        l.apply(vec![to(&gone, "w/again", true), gone], false, 4);
+        assert_eq!((sums(&l, "a"), l.get("a").unwrap().added as i64), ((0, 3 * GB, 0), 3 * GB));
+        assert_eq!(l.get("a").unwrap().likely_places(1), [("w/again".to_string(), 3 * GB as u64)]);
+        assert_eq!(l.end("a", "1", half, 5), None);
+        // A real deletion afterwards still counts.
+        l.apply(vec![Change { path: "w/again".into(), ..folder("other", -3 * GB) }], false, 6);
+        assert_eq!(sums(&l, "a"), (0, 0, 0));
+    }
+
+    #[test]
+    fn the_index_tells_a_move_from_new_files() {
+        let d = super::Dir::new("moves");
+        d.file("one/data/f", 2);
+        d.file("two/x", 1);
+        let mut i = d.scan();
+        std::fs::rename(d.0.join("one/data"), d.0.join("two/data")).unwrap();
+        d.refresh(&mut i, "two");
+        d.refresh(&mut i, "one");
+        let seen: Vec<(String, bool, bool)> = i.history.uncredited.iter().map(|c| (c.path.clone(), c.bytes > 0, c.moved)).collect();
+        assert_eq!(seen, [("two/data".into(), true, true), ("one/data".into(), false, false)]);
+        assert_eq!(i.history.uncredited[0].ino, i.history.uncredited[1].ino);
+    }
+
+    #[test]
+    fn a_check_lowers_claims_to_what_is_there() {
+        let mut l = Ledger::default();
+        l.begin(&who("a", "u/arc"), "1", vec![], false, 0);
+        l.apply(vec![folder("u/arc/big", 3 * GB), folder("u/arc/gone", GB), folder("v/x", GB)], false, 1);
+        l.check(|path, _| if path == "u/arc/big" { GB as u64 } else { 0 });
+        assert_eq!(sums(&l, "a"), (0, GB, 0));
+    }
+
+    #[test]
+    fn a_busy_disk_does_not_hold_up_commands() {
+        let mut l = Ledger::default();
+        for id in 0..20 {
+            l.begin(&who(&format!("s{id}"), &format!("u/{id}")), "1", vec![], false, 0);
+        }
+        let all = |sign: i64| (0..10_000).map(|i| files(&format!("v/{i}"), sign * 1_000_000)).collect::<Vec<_>>();
+        l.apply(all(1), false, 1);
+        let started = std::time::Instant::now();
+        l.apply(all(-1), false, 2);
+        assert!(started.elapsed().as_millis() < 1000, "{:?}", started.elapsed());
+        assert!((0..20).all(|id| sums(&l, &format!("s{id}")).2 == 0));
+    }
+
+    #[test]
+    fn setup_leaves_what_it_does_not_understand() {
+        let edit = |old: &str, install| rewrite(old, |f| edit_shared(f, "/new/dsk", Agent::Claude, install));
+        // Another tool whose hooks look alike.
+        let theirs = r#"{"hooks": {"Stop": [{"hooks": [{"command": "/opt/mytool hook claude 2>/dev/null || true"}, {"command": "'/x/notdsk' hook claude 2>/dev/null || true"}]}]}}"#;
+        let same = |a: &str, b: &str| assert_eq!(serde_json::from_str::<Value>(a).unwrap(), serde_json::from_str::<Value>(b).unwrap());
+        same(&edit(&edit(theirs, true).unwrap(), false).unwrap(), theirs);
+        // What the user added after ours stays after ours.
+        let ours = edit("{}", true).unwrap();
+        let later = rewrite(&ours, |f| {
+            f["hooks"]["Stop"].as_array_mut().unwrap().push(json!({"hooks": [{"command": "later"}]}));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(edit(&later, true).unwrap(), later);
+        // Another dsk took its place: replaced, not doubled.
+        let moved = rewrite(&later, |f| edit_shared(f, "/other/dsk", Agent::Claude, true)).unwrap();
+        assert_eq!((moved.matches("/other/dsk").count(), moved.contains("/new/dsk")), (5, false));
+        for lossy in [r#"{"a": 1, "a": 2}"#, r#"{"id": 123456789012345678901234567890}"#, r#"{"x": 0.1234567890123456789}"#] {
+            assert!(edit(lossy, true).is_err(), "{lossy}");
+        }
+        for fine in [r#"{"a": "x: 1, \"b\": 2", "n": [-1, 2.5, 18446744073709551615]}"#, "{}", ""] {
+            assert!(edit(fine, true).is_ok(), "{fine}");
+        }
+        assert!(rewrite(r#"{"dsk": {"Stop": [{"command": "mine"}]}}"#, |f| edit_antigravity(f, "/dsk", true)).is_err());
+    }
+
+    #[test]
+    fn names_cannot_pose_as_anything_else() {
+        assert_eq!(crate::render::nice("/tmp/a\u{1b}[31m\nb`rm`"), "/tmp/a?[31m?b?rm?");
+    }
+}
+
+/// Attribution after the fact, from transcripts and file dates.
+mod blame {
+    use crate::blame::{Arrival, replay};
+    use crate::hook::Agent;
+    use crate::ledger::{Ledger, Verdict, Who};
+    use crate::sys;
+    use crate::transcripts::{self, Ran, seconds};
+    use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::Command;
+
+    const T: i64 = 1_797_826_230;
+
+    fn iso(at: i64) -> String {
+        let out = Command::new("date").args(["-u", "-r", &at.to_string(), "+%Y-%m-%dT%H:%M:%S.123Z"]).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().into()
+    }
+
+    #[test]
+    fn times_are_read_like_date_prints_them() {
+        for at in [0, 951_782_399, 951_782_400, 1_709_164_800, 1_735_689_599, T, 4_107_542_400] {
+            assert_eq!(seconds(&iso(at)), Some(at));
+        }
+        assert_eq!(seconds("2026-12-21T04:10:30Z"), Some(T));
+        assert_eq!(seconds("2026-12-21T04:10:30+01:00"), None);
+        assert_eq!(seconds("yesterday"), None);
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dsk-blame-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    fn read_all(home: &Path, since: i64, until: i64) -> Vec<Ran> {
+        transcripts::commands(&transcripts::all(home), since, until, home)
+    }
+
+    fn write(path: &Path, lines: &[String]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, lines.join("\n") + "\n").unwrap();
+    }
+
+    #[test]
+    fn every_agents_transcripts_are_understood() {
+        let home = temp("formats");
+        let (a, b) = (iso(T), iso(T + 9));
+        let repo = home.join("work/repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let claude = [
+            format!(r#"{{"message":{{"content":[{{"type":"tool_use","id":"c1","name":"Bash","input":{{"command":"make","run_in_background":true}}}}]}},"cwd":"/w","sessionId":"claude-1","timestamp":"{a}"}}"#),
+            format!(r#"{{"message":{{"content":[{{"type":"tool_result","tool_use_id":"c1","content":"\"timestamp\":\"x\""}}]}},"cwd":"/w","sessionId":"claude-1","timestamp":"{b}"}}"#),
+        ];
+        write(&home.join(".claude/projects/-w/claude-1.jsonl"), &claude);
+        // A resumed session starts with a copy.
+        write(&home.join(".claude/projects/-w/claude-2.jsonl"), &claude);
+        let root = "01a19bd9-6265-7472-a89e-74dba9a76a68";
+        write(&home.join(".codex/sessions/2026/12/21/rollout-2026-12-21T04-10-30-01a294d2-1083-7b33-b656-45fa391b6d6f.jsonl"), &[
+            format!(r#"{{"timestamp":"{a}","type":"session_meta","payload":{{"session_id":"{root}","id":"01a294d2-1083-7b33-b656-45fa391b6d6f","cwd":"/w"}}}}"#),
+            format!(r#"{{"timestamp":"{a}","type":"response_item","payload":{{"type":"custom_tool_call","call_id":"x1","name":"exec","input":"tools.exec_command({{cmd:\"cargo build\",workdir:\"/w/sub\"}})"}}}}"#),
+            format!(r#"{{"timestamp":"{b}","type":"response_item","payload":{{"type":"custom_tool_call_output","call_id":"x1","output":[{{"text":"Script running with cell ID 5"}}]}}}}"#),
+        ]);
+        write(&home.join(".pi/agent/sessions/-w/2026-12-21T04-10-30-532Z_other.jsonl"), &[
+            format!(r#"{{"type":"session","version":3,"id":"pi-1","timestamp":"{a}","cwd":"/w"}}"#),
+            format!(r#"{{"type":"message","timestamp":"{a}","message":{{"role":"assistant","content":[{{"type":"toolCall","id":"p1","name":"bash","arguments":{{"command":"make"}}}}]}}}}"#),
+            format!(r#"{{"type":"message","timestamp":"{b}","message":{{"role":"toolResult","toolCallId":"p1","content":[]}}}}"#),
+        ]);
+        let file = repo.join("src/main.rs");
+        write(&home.join(".gemini/antigravity/brain/agy-1/.system_generated/logs/transcript_full.jsonl"), &[
+            format!(r#"{{"type":"PLANNER_RESPONSE","created_at":"{a}","tool_calls":[{{"name":"read_file","args":{{"Path":"{}"}}}},{{"name":"run_command","args":{{"CommandLine":"make"}}}}]}}"#, file.display()),
+            format!(r#"{{"type":"GENERIC","created_at":"{a}","content":"Tool is running as a background task"}}"#),
+            format!(r#"{{"type":"PLANNER_RESPONSE","created_at":"{b}","tool_calls":[]}}"#),
+        ]);
+        let mut all = read_all(&home, T, T + 10);
+        all.sort_by_key(|r| r.agent.id());
+        let short: Vec<(&str, &str, String, &str, bool)> =
+            all.iter().map(|r| (r.agent.id(), r.session.as_str(), r.cwd.display().to_string(), r.command.lines().find(|l| l.contains(' ') || *l == "make").unwrap_or(""), r.background)).collect();
+        assert!(all.iter().all(|r| (r.start, r.end) == (T, T + 9)), "{all:?}");
+        assert_eq!(short[0], ("antigravity", "agy-1", repo.display().to_string(), "make", true));
+        assert_eq!((short[1].0, short[1].2.as_str(), short[1].3, short[1].4), ("claude", "/w", "make", true));
+        assert_eq!((short[2].1, short[2].2.as_str(), short[2].4), (root, "/w/sub", true));
+        assert!(all[2].command.lines().any(|l| l == "cargo build"));
+        assert_eq!(short[3], ("pi", "pi-1", "/w".into(), "make", false));
+        assert_eq!(all.len(), 4, "the copied transcript counts once");
+        assert_eq!(read_all(&home, T + 86_400, T + 90_000), []);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn long_transcripts_are_read_from_the_right_place() {
+        // Commands cannot be newer than the transcript.
+        let start = T - 10 * 86_400;
+        let home = temp("long");
+        let path = home.join(".claude/projects/-w/long.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        let padding = "x".repeat(30_000);
+        for i in 0..600 {
+            let at = iso_fast(start + i * 600);
+            writeln!(out, r#"{{"message":{{"content":[{{"type":"tool_use","id":"c{i}","input":{{"command":"echo {padding}"}}}}]}},"cwd":"/w","sessionId":"long","timestamp":"{at}"}}"#).unwrap();
+            writeln!(out, r#"{{"message":{{"content":[{{"type":"tool_result","tool_use_id":"c{i}"}}]}},"cwd":"/w","sessionId":"long","timestamp":"{at}"}}"#).unwrap();
+            writeln!(out, r#"{{"type":"mode","sessionId":"long"}}"#).unwrap();
+        }
+        out.into_inner().unwrap();
+        let (since, until) = (start + 300 * 600, start + 303 * 600);
+        let starts: Vec<i64> = read_all(&home, since, until).iter().map(|r| r.start).filter(|s| *s >= since).collect();
+        assert_eq!(starts, (300..=303).map(|i| start + i * 600).collect::<Vec<_>>());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    /// Like `iso`, for days in December, without starting a program.
+    fn iso_fast(at: i64) -> String {
+        let s = at - (T - T % 86_400) + 10 * 86_400;
+        format!("2026-12-{:02}T{:02}:{:02}:{:02}Z", 11 + s / 86_400, s / 3600 % 24, s / 60 % 60, s % 60)
+    }
+
+    #[test]
+    fn unpacked_and_copied_files_keep_the_time_they_arrived() {
+        let dir = temp("arrivals");
+        let before = sys::now();
+        std::fs::write(dir.join("old"), vec![1u8; 8192]).unwrap();
+        let ok = |c: &mut Command| assert!(c.current_dir(&dir).status().unwrap().success());
+        ok(Command::new("touch").args(["-t", "202001010000", "old"]));
+        ok(Command::new("tar").args(["cf", "t.tar", "old"]));
+        std::fs::create_dir(dir.join("out")).unwrap();
+        ok(Command::new("tar").args(["xf", "t.tar", "-C", "out"]));
+        let mut seen = Vec::new();
+        sys::arrivals(dir.join("out").to_str().unwrap().as_bytes(), |at, bytes| seen.push((at, bytes))).unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].0 >= before - 1 && seen[0].1 == 8192, "{seen:?}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn ran(session: &str, call: &str, start: i64, end: i64, background: bool) -> Ran {
+        Ran { session: session.into(), agent: Agent::Claude, call: call.into(), cwd: "/w".into(), command: String::new(), start, end, background }
+    }
+
+    /// Everyone works in `w`. Returns likely and maybe bytes by session, and
+    /// what nobody explains.
+    fn judge(all: &[Ran], at: i64, folder: &str) -> (BTreeMap<String, (u64, u64)>, u64) {
+        let mut sorted: Vec<&Ran> = all.iter().collect();
+        sorted.sort_by_key(|r| r.start);
+        let mut who = |r: &Ran| Who { session: r.session.clone(), agent: "claude".into(), cwd: "w".into(), parent: None, project: Some("w".into()), scratch: None };
+        let found = replay(&sorted, &[Arrival { at, folder: folder.into(), bytes: 7 }], &mut who, Path::new("/none"));
+        let sum = |m: &BTreeMap<String, u64>| m.values().sum::<u64>();
+        (found.sessions.iter().map(|(id, t)| (id.clone(), (sum(&t.likely), sum(&t.maybe)))).collect(), sum(&found.unknown))
+    }
+
+    #[test]
+    fn blame_goes_to_whoever_was_working_there() {
+        let sure = |id: &str| (BTreeMap::from([(id.to_string(), (7, 0))]), 0);
+        let maybe = |ids: &[&str]| (ids.iter().map(|id| (id.to_string(), (0, 7))).collect::<BTreeMap<_, _>>(), 0);
+        let nobody = (BTreeMap::new(), 7);
+        let build = ran("a", "1", 100, 200, false);
+        assert_eq!(judge(&[build.clone()], 150, "w/target"), sure("a"));
+        assert_eq!(judge(&[build.clone()], 150, "elsewhere"), nobody);
+        assert_eq!(judge(&[build.clone()], 50, "w/target"), nobody, "before it started");
+        assert_eq!(judge(&[build.clone()], 1000, "w/target"), maybe(&["a"]), "its turn was over");
+        assert_eq!(judge(&[build.clone()], 200 + 3 * 3600, "w/target"), nobody, "long over");
+        let server = ran("a", "1", 100, 101, true);
+        assert_eq!(judge(&[server.clone()], 1000, "w/target"), sure("a"), "left running");
+        // Someone else has a quick look while the server writes.
+        let look = ran("b", "2", 999, 1001, false);
+        assert_eq!(judge(&[server, look.clone()], 1000, "w/target"), maybe(&["a", "b"]));
+        let busy: Vec<Ran> = (0..9).map(|i| ran("a", &format!("a{i}"), 900 + i * 10, 901 + i * 10, false)).collect();
+        assert_eq!(judge(&[busy.clone(), vec![look]].concat(), 1000, "w/target"), maybe(&["a", "b"]), "not the visitor alone");
+        let later = ran("b", "2", 5000, 5100, false);
+        assert_eq!(judge(&[busy, vec![later]].concat(), 5050, "w/target"), sure("b"), "the other one is long done");
+    }
+
+    #[test]
+    fn a_quick_look_does_not_take_the_blame_for_background_work() {
+        let who = |id: &str| Who { session: id.into(), agent: "claude".into(), cwd: "w".into(), parent: None, project: Some("w".into()), scratch: None };
+        let mut l = Ledger::default();
+        l.begin(&who("server"), "1", vec![], true, 0);
+        l.end("server", "1", |_| None, 1);
+        l.idle("server", true, 2);
+        l.begin(&who("visitor"), "2", vec![], false, 60);
+        assert!(matches!(l.judge("w/data", 60), Verdict::Shared(ids) if ids.len() == 2));
+        l.idle("server", false, 61);
+        assert!(matches!(l.judge("w/data", 61), Verdict::Likely(id) if id == "visitor"));
+    }
+
+    #[test]
+    fn a_long_build_keeps_its_claim() {
+        let who = Who { session: "a".into(), agent: "claude".into(), cwd: "w".into(), parent: None, project: Some("w".into()), scratch: None };
+        let mut l = Ledger::default();
+        l.begin(&who, "1", vec![], false, 0);
+        assert!(matches!(l.judge("w/target", 3600), Verdict::Likely(_)));
     }
 }

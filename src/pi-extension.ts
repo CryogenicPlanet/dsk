@@ -4,11 +4,12 @@ import { spawn } from "node:child_process";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const DSK = "__DSK__";
-const TIMEOUT_MS = 10_000;
+const TIMEOUT_MS = 3_000;
 
 /** Runs the hook. A missing or failing dsk must never get in the way, so it then says nothing. */
 const tell = (event: string, ctx: ExtensionContext, more: Record<string, unknown> = {}): Promise<string> =>
-  new Promise((resolve) => {
+  // A damaged dsk makes spawn throw at once, and Pi blocks a command whose hook fails.
+  new Promise<string>((resolve) => {
     const child = spawn(DSK, ["hook", "pi"], { stdio: ["pipe", "pipe", "ignore"], timeout: TIMEOUT_MS });
     const chunks: Buffer[] = [];
     child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -17,7 +18,7 @@ const tell = (event: string, ctx: ExtensionContext, more: Record<string, unknown
     child.stdin.on("error", () => resolve(""));
     const session = { session_id: ctx.sessionManager.getSessionId(), cwd: ctx.cwd };
     child.stdin.end(JSON.stringify({ ...session, hook_event_name: event, ...more }));
-  });
+  }).catch(() => "");
 
 const commandOf = (input: unknown): string | undefined => {
   if (typeof input !== "object" || input === null || !("command" in input)) return undefined;

@@ -13,6 +13,8 @@ pub enum Request {
     Tree { path: String, depth: usize, limit: usize },
     Grow { path: String, seconds: i64, limit: usize },
     Files { path: String, limit: usize },
+    /// Folders by the size of the files directly inside, largest first.
+    Heavy { path: String, limit: usize },
     Rescan,
     Stop,
     /// What one agent session added, by id or the start of it.
@@ -20,7 +22,8 @@ pub enum Request {
     Agents,
     /// From agent hooks. Paths in these are relative to the volume.
     Seen { who: Who },
-    Begin { who: Who, action: String, targets: Vec<Target> },
+    /// `background`: the command leaves something running when it returns.
+    Begin { who: Who, action: String, targets: Vec<Target>, #[serde(default)] background: bool },
     /// `note`: whether the agent can be told something now.
     End { session: String, action: String, note: bool },
     Idle { session: String, background: bool },
@@ -35,6 +38,7 @@ pub enum Response {
     Tree(Tree),
     Grow(Grow),
     Files(Files),
+    Heavy(Heavy),
     Session(Session),
     Agents(Agents),
     Note(Note),
@@ -180,4 +184,44 @@ pub struct Note {
     pub places: Vec<Place>,
     pub holds: u64,
     pub free: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Heavy {
+    pub path: String,
+    pub folders: Vec<String>,
+    /// What the folders beyond the limit hold.
+    pub left_out: u64,
+}
+
+/// A session that made files in the folder asked about.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Culprit {
+    pub id: String,
+    pub agent: String,
+    pub title: Option<String>,
+    pub transcript: Option<String>,
+    pub likely: u64,
+    pub places: Vec<Place>,
+    /// Added where it had worked shortly before, or by one of several sessions
+    /// working there.
+    pub maybe: u64,
+    pub first: i64,
+    pub last: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Blame {
+    pub path: String,
+    pub total: u64,
+    /// How many sessions there are, of which `culprits` lists the largest.
+    pub sessions: usize,
+    pub culprits: Vec<Culprit>,
+    pub maybe: u64,
+    /// Made while no session was working there.
+    pub unknown: u64,
+    pub unknown_places: Vec<Place>,
+    pub not_read: u64,
+    /// Folders that could not be read.
+    pub unreadable: usize,
 }

@@ -87,17 +87,32 @@ the disk free, it's every 100 MB.
 
 macOS doesn't say which program changed a folder, so `dsk` works it out and tells you how sure it is:
 
-| Counted as | Where the space appeared                                                                  |
-| ---------- | ----------------------------------------------------------------------------------------- |
-| Its own    | In the session's own scratch folder.                                                      |
-| Likely     | In its project, a folder its command named, or a cache its command fills, like `~/.cargo`. |
-| Unsure     | Anywhere else while it ran a command, or in a folder that two sessions share.             |
+| Counted as | Where the space appeared                                                                     |
+| ---------- | -------------------------------------------------------------------------------------------- |
+| Its own    | In the session's own scratch folder.                                                         |
+| Likely     | In its project while it ran a command, in a folder that command made, or in a cache it fills, like `~/.cargo`. |
+| Unsure     | Anywhere else while it ran a command, or where another session was working too.              |
 
-Unsure space isn't part of a session's total. If an agent starts another one, the space goes to the one that did
-the work. If a program without hooks writes to a session's project, `dsk` can't tell them apart.
+Unsure space isn't part of a session's total, and agents aren't told to delete it. Only reading a folder never
+counts, and neither does renaming one. If an agent starts another one, the space goes to the one that did the work.
+If a program without hooks writes to a session's project while it runs a command, `dsk` can't tell them apart.
 
-The hooks add about 15 milliseconds to each command, and never approve or block one. The records stay on your Mac
-for 30 days.
+The hooks add about 25 milliseconds to each command, and never approve or block one. If `dsk` is stuck, a command
+waits 2.3 seconds at most. The records stay on your Mac for 30 days.
+
+### Who made this folder?
+
+`dsk blame` also covers sessions from before you ran `dsk setup`:
+
+```sh
+dsk blame ~/code/app      # which sessions made the files in here
+dsk blame                 # the whole disk; takes a minute or so
+```
+
+It compares the time each file was put in its folder with the commands in your agents' transcripts. Unpacked and
+copied files keep their old dates, but not that one. LIKELY means one session was running a command there at that
+moment. MAYBE means it had worked there in the two hours before, or was one of several sessions there. Transcripts
+are only read, and nothing leaves your Mac.
 
 ## What the columns mean
 

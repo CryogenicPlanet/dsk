@@ -52,10 +52,12 @@ pub fn start_if_stopped(paths: &Paths) -> Result<()> {
     if UnixStream::connect(paths.socket()).is_ok() { Ok(()) } else { start(paths) }
 }
 
-/// Says something to a running daemon. Gives up rather than hold up an agent.
-pub fn tell(request: &Request) -> Option<Response> {
+/// Says something to a running daemon. Gives up rather than hold up an agent;
+/// the daemon still acts on what it was told.
+pub fn tell(request: &Request, wait: Duration) -> Option<Response> {
     let stream = UnixStream::connect(Paths::from_env().socket()).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(8))).ok()?;
+    stream.set_read_timeout(Some(wait)).ok()?;
+    stream.set_write_timeout(Some(wait)).ok()?;
     exchange(stream, request).ok()
 }
 

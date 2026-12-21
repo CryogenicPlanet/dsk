@@ -27,10 +27,18 @@ fn bucket(at: i64, now: i64) -> i64 {
     at - at.rem_euclid(width)
 }
 
+/// A folder that came or went, and whether it is still known elsewhere.
+pub struct Moved {
+    pub ino: u64,
+    pub elsewhere: bool,
+}
+
 impl History {
     /// `tree`: a whole folder came or went, not files directly inside it.
-    pub fn record(&mut self, path: &[u8], bytes: i64, tree: bool, now: i64) {
-        self.uncredited.push(Change { path: String::from_utf8_lossy(path).into_owned(), bytes, tree });
+    pub fn record(&mut self, path: &[u8], bytes: i64, tree: Option<Moved>, now: i64) {
+        let (ino, moved) = tree.as_ref().map_or((0, false), |t| (t.ino, t.elsewhere));
+        let path_text = String::from_utf8_lossy(path).into_owned();
+        self.uncredited.push(Change { path: path_text, bytes, tree: tree.is_some(), ino, moved });
         *self.changes.entry((bucket(now, now), path.into())).or_default() += bytes;
     }
 

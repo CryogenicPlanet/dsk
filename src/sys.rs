@@ -28,6 +28,8 @@ const CMN_NAME: u32 = 0x1;
 const CMN_DEVID: u32 = 0x2;
 const CMN_OBJTYPE: u32 = 0x8;
 const CMN_MODTIME: u32 = 0x400;
+const CMN_CRTIME: u32 = 0x200;
+const CMN_ADDEDTIME: u32 = 0x1000_0000;
 const CMN_FLAGS: u32 = 0x4_0000;
 const CMN_FILEID: u32 = 0x200_0000;
 const CMN_ERROR: u32 = 0x2000_0000;
@@ -180,6 +182,90 @@ pub fn read_dir(path: &[u8], dev: i32, buf: &mut Buffer, mut each: impl FnMut(En
                 record = record.add(len);
             }
         }
+    }
+}
+
+/// For each file in a folder: when it was put there, and its share of the
+/// blocks it uses together with its clones and hard links.
+pub fn arrivals(path: &[u8], mut each: impl FnMut(i64, u64)) -> io::Result<()> {
+    let c = cstr(path)?;
+    // SAFETY: valid C string; the descriptor is owned by `Fd`.
+    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = Fd(fd);
+    let mut al = AttrList {
+        bitmapcount: 5,
+        reserved: 0,
+        // The call is refused without the name.
+        common: CMN_RETURNED | CMN_NAME | CMN_OBJTYPE | CMN_CRTIME | CMN_ADDEDTIME | CMN_ERROR,
+        vol: 0,
+        dir: 0,
+        file: FILE_LINKCOUNT | FILE_ALLOCSIZE,
+        fork: NEXT_CLONE_REFCNT,
+    };
+    let mut buf = buffer();
+    loop {
+        // SAFETY: buffer pointer and length match; the kernel stays in bounds.
+        let n = unsafe {
+            getattrlistbulk(fd.0, &mut al, buf.as_mut_ptr().cast(), buf.len() * 8, u64::from(FSOPT_ATTR_CMN_EXTENDED))
+        };
+        match n {
+            0 => return Ok(()),
+            ..0 => {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINTR) {
+                    return Err(err);
+                }
+            }
+            _ => {}
+        }
+        let mut record = buf.as_ptr().cast::<u8>();
+        for _ in 0..n {
+            // SAFETY: as in `read_dir`: `n` records, each led by its length,
+            // holding only the attributes named in `returned`, in bit order.
+            unsafe {
+                let len = record.cast::<u32>().read_unaligned() as usize;
+                let mut c = Cursor(record.add(4));
+                let [common, _, _, file, fork] = c.read::<[u32; 5]>();
+                let failed = c.opt(common & CMN_ERROR != 0, 0u32);
+                c.opt(common & CMN_NAME != 0, [0u32; 2]);
+                let kind = c.opt(common & CMN_OBJTYPE != 0, VDIR);
+                let created = c.opt(common & CMN_CRTIME != 0, [0i64; 2])[0];
+                let added = c.opt(common & CMN_ADDEDTIME != 0, [0i64; 2])[0];
+                if kind != VDIR && failed == 0 {
+                    let nlink = c.opt(file & FILE_LINKCOUNT != 0, 1u32);
+                    let alloc = c.opt(file & FILE_ALLOCSIZE != 0, 0u64);
+                    let refcnt = c.opt(fork & NEXT_CLONE_REFCNT != 0, 1u32);
+                    let share = alloc / u64::from(nlink.max(1)) / u64::from(refcnt.max(1));
+                    if share > 0 {
+                        each(if added > 0 { added } else { created }, share);
+                    }
+                }
+                record = record.add(len);
+            }
+        }
+    }
+}
+
+/// `Dec 8 02:11`, or with the year when that is not this year.
+pub fn date(at: i64) -> String {
+    let parts = |at: i64| {
+        // SAFETY: `tm` is plain data that localtime_r fills in.
+        unsafe {
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&at, &mut tm);
+            tm
+        }
+    };
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let t = parts(at);
+    let month = MONTHS.get(t.tm_mon as usize).copied().unwrap_or("?");
+    if t.tm_year == parts(now()).tm_year {
+        format!("{month} {} {:02}:{:02}", t.tm_mday, t.tm_hour, t.tm_min)
+    } else {
+        format!("{month} {} {}", t.tm_mday, t.tm_year + 1900)
     }
 }
 

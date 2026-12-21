@@ -4,10 +4,11 @@
 
 use crate::client;
 use crate::daemon::{Paths, VOLUME};
-use crate::error::{Context, Result};
-use crate::ledger::{Target, Who};
+use crate::error::{Context, Error, Result};
+use crate::ledger::{Reach, Target, Who};
 use crate::proto::{Note, Request, Response};
 use crate::render::{nice, size};
+use std::time::Duration;
 use crate::sys;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,18 +35,41 @@ impl Agent {
         }
     }
 
-    /// The variables that name the session inside an agent's own commands.
-    const SESSION_VARIABLES: [&str; 4] =
-        ["ANTIGRAVITY_ROOT_CONVERSATION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"];
-
-    /// The session this command runs in. Claude Code comes last because it is
-    /// the one that most often starts the others, which then see both.
-    pub fn current_session() -> Option<String> {
-        Self::sessions_around().next()
+    /// What a command that starts this agent contains.
+    pub fn program(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude ",
+            Agent::Codex => "codex ",
+            Agent::Antigravity => "agy ",
+            Agent::Pi => "pi ",
+        }
     }
 
-    fn sessions_around() -> impl Iterator<Item = String> {
-        Self::SESSION_VARIABLES.iter().filter_map(|v| std::env::var(v).ok()).filter(|id| !id.is_empty())
+    /// The variables that name the session inside an agent's own commands.
+    fn variables(self) -> &'static [&'static str] {
+        match self {
+            Agent::Antigravity => &["ANTIGRAVITY_ROOT_CONVERSATION_ID", "ANTIGRAVITY_CONVERSATION_ID"],
+            Agent::Codex => &["CODEX_THREAD_ID"],
+            Agent::Claude => &["CLAUDE_CODE_SESSION_ID"],
+            Agent::Pi => &[],
+        }
+    }
+}
+
+/// The sessions around this command, one per agent. When one agent starts
+/// another, the inner one sees both.
+fn sessions_around() -> Vec<String> {
+    let value = |v: &&str| std::env::var(v).ok().filter(|id| !id.is_empty());
+    Agent::ALL.into_iter().filter_map(|a| a.variables().iter().find_map(value)).collect()
+}
+
+/// The session this command runs in, unless that is a guess: showing an agent
+/// another one's files as its own is worse than asking.
+pub fn current_session() -> Result<String> {
+    match &sessions_around()[..] {
+        [one] => Ok(one.clone()),
+        [] => Err(Error::Usage("which session? `dsk agents` lists them".into())),
+        many => Err(Error::Usage(format!("one agent started another here, so say which session: {}", many.join(" or ")))),
     }
 }
 
@@ -93,7 +117,7 @@ struct AntigravityCall {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     Start,
-    Begin { action: String, command: String, dir: PathBuf },
+    Begin { action: String, command: String, dir: PathBuf, background: bool },
     End { action: String },
     /// The next thing the agent reads can carry a note.
     Listening,
@@ -117,7 +141,12 @@ pub fn parse(agent: Agent, text: &str) -> Result<Call> {
         let i: ClaudeInput = serde_json::from_str(text)?;
         let event = match i.hook_event_name.as_str() {
             "SessionStart" => Event::Start,
-            "PreToolUse" => Event::Begin { action: i.tool_use_id, command: string(&i.tool_input, "command"), dir: i.cwd.clone() },
+            "PreToolUse" => {
+                let command = string(&i.tool_input, "command");
+                let asked = i.tool_input.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
+                let background = asked || leaves_something_running(&command);
+                Event::Begin { action: i.tool_use_id, command, dir: i.cwd.clone(), background }
+            }
             "PostToolUse" | "PostToolUseFailure" => Event::End { action: i.tool_use_id },
             "Stop" | "Interrupt" => Event::Stop { background: !i.background_tasks.is_empty() },
             _ => Event::Other,
@@ -133,7 +162,9 @@ pub fn parse(agent: Agent, text: &str) -> Result<Call> {
         "SessionStart" => Event::Start,
         "PreToolUse" => {
             let dir = args.get("Cwd").and_then(Value::as_str).map_or_else(|| i.cwd.clone(), |d| i.cwd.join(d));
-            Event::Begin { action, command: string(&args, "CommandLine"), dir }
+            let command = string(&args, "CommandLine");
+            let background = leaves_something_running(&command);
+            Event::Begin { action, command, dir, background }
         }
         "PostToolUse" => Event::End { action },
         "PreInvocation" => Event::Listening,
@@ -158,6 +189,10 @@ pub fn answer(agent: Agent, name: &str, text: Option<String>) -> Option<String> 
     }
 }
 
+/// How long a command waits for a daemon that is busy or stuck, at most.
+const BEFORE: Duration = Duration::from_millis(300);
+const AFTER: Duration = Duration::from_secs(2);
+
 pub fn run(agent: Agent) -> Result<()> {
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text).context("reading the hook input")?;
@@ -168,35 +203,40 @@ pub fn run(agent: Agent) -> Result<()> {
         session: call.session.clone(),
         agent: agent.id().into(),
         cwd: on_volume(&call.cwd).unwrap_or_default(),
-        parent: Agent::sessions_around().find(|id| *id != call.session),
+        parent: sessions_around().into_iter().find(|id| *id != call.session),
         project: project(&call.cwd, &home),
         scratch: call.scratch.as_deref().and_then(on_volume),
     };
-    let note = |action: String| match client::tell(&Request::End { session: call.session.clone(), action, note: true }) {
-        Some(Response::Note(n)) => Some(wording(agent, &call.session, &n)),
+    let note = |action: String| match client::tell(&Request::End { session: call.session.clone(), action, note: true }, AFTER) {
+        Some(Response::Note(n)) => Some(wording(&call.session, &n)),
         _ => None,
     };
     let said = match call.event {
         Event::Start => {
-            client::start_if_stopped(&Paths::from_env())?;
-            client::tell(&Request::Seen { who: who() });
-            let look = look(agent, &session);
-            Some(format!("dsk records the disk space this session adds. {look} shows how much, and where."))
+            let paths = Paths::from_env();
+            // The first scan is left to a terminal, which may read more folders
+            // than an agent's app.
+            if paths.index().exists() {
+                client::start_if_stopped(&paths)?;
+            }
+            let refused = matches!(client::tell(&Request::Seen { who: who() }, BEFORE), Some(Response::Error { .. }));
+            (!refused).then(|| format!("dsk records the disk space this session adds. `dsk session {session}` shows how much, and where."))
         }
-        Event::Begin { action, command, dir } => {
-            client::tell(&Request::Begin { who: who(), action, targets: targets(&command, &dir, &home) });
+        Event::Begin { action, command, dir, background } => {
+            let targets = reading(&command, &dir, &home).writes;
+            client::tell(&Request::Begin { who: who(), action, targets, background }, BEFORE);
             None
         }
         // Antigravity shows the agent nothing after a tool, only before the
         // next model call, so the note has to wait for that.
         Event::End { action } if agent == Agent::Antigravity => {
-            client::tell(&Request::End { session, action, note: false });
+            client::tell(&Request::End { session, action, note: false }, AFTER);
             None
         }
         Event::End { action } => note(action),
         Event::Listening => note(String::new()),
         Event::Stop { background } => {
-            client::tell(&Request::Idle { session, background });
+            client::tell(&Request::Idle { session, background }, BEFORE);
             None
         }
         Event::Other => None,
@@ -207,27 +247,16 @@ pub fn run(agent: Agent) -> Result<()> {
     Ok(())
 }
 
-/// The command that shows a session. Pi gives its commands no id to look up.
-fn look(agent: Agent, session: &str) -> String {
-    if agent == Agent::Pi { format!("`dsk session {session}`") } else { "`dsk session`".into() }
-}
-
-fn wording(agent: Agent, session: &str, n: &Note) -> String {
-    let places: Vec<String> = n.places.iter().map(|p| format!("{} in {}", size(p.bytes), printable(&nice(&p.path)))).collect();
-    let look = look(agent, session);
+fn wording(session: &str, n: &Note) -> String {
+    let places: Vec<String> = n.places.iter().map(|p| format!("{} in \"{}\"", size(p.bytes), nice(&p.path).chars().take(200).collect::<String>())).collect();
     format!(
         "dsk: this session's commands added about {} of disk space since the last note, mostly {}. It now holds {}, and {} is free. \
-         Delete what you created and no longer need; {look} lists it.",
+         Delete what you created and no longer need; `dsk session {session}` lists it.",
         size(n.added),
         places.join(", "),
         size(n.holds),
         size(n.free)
     )
-}
-
-/// Folder names go into the agent's context, so they must stay names.
-fn printable(path: &str) -> String {
-    path.chars().filter(|c| !c.is_control()).take(200).collect()
 }
 
 /// The path relative to the volume, as the index knows it. Parts that do not
@@ -247,30 +276,49 @@ fn is_project(dir: &Path) -> bool {
 /// Whether everything below a folder can be put down to whoever works in it.
 /// Not so for home, system folders, or a folder full of separate projects.
 fn is_too_broad(dir: &Path, home: &Path) -> bool {
-    let shared = ["/tmp", "/private/tmp", "/var", "/private/var", "/opt", "/usr", "/Applications", "/Volumes"];
-    let direct_in_home = ["Library", "Desktop", "Documents", "Downloads", ".cache", ".config", ".local"];
-    home.starts_with(dir)
-        || shared.iter().any(|s| dir == Path::new(s))
-        || direct_in_home.iter().any(|d| dir == home.join(d))
-        || dir.starts_with(home.join("Library"))
-        || is_temp_root(dir)
-        || (!is_project(dir) && holds_projects(dir))
-}
-
-/// `/var/folders/ab/xyz/T`, which every program shares, and what is above it.
-fn is_temp_root(dir: &Path) -> bool {
-    dir.strip_prefix("/private").map_or(dir.strip_prefix("/var/folders"), |d| d.strip_prefix("var/folders")).is_ok_and(|d| d.components().count() <= 3)
+    // As they really are, so that links and letter case make no difference.
+    let real = |p: &Path| on_volume(p).map(|rel| Path::new("/").join(rel));
+    let (Some(dir), Some(home)) = (real(dir), real(home)) else { return true };
+    if home.starts_with(&dir) {
+        return true;
+    }
+    if let Ok(inside) = dir.strip_prefix(&home) {
+        let ordinary = ["Library", "Desktop", "Documents", "Downloads", "Pictures", "Movies", "Music", "Public", "Applications"];
+        let name = inside.iter().next().and_then(|n| n.to_str()).unwrap_or_default();
+        let at_top = inside.components().count() == 1;
+        return name == "Library"
+            || (at_top && (ordinary.contains(&name) || name.starts_with('.')) && !is_project(&dir))
+            || (!is_project(&dir) && holds_projects(&dir));
+    }
+    let depth = dir.components().count() - 1;
+    let below = |top: &str| dir.starts_with(top);
+    // `/private/var/folders/ab/xyz/T` is one user's temporary folder.
+    let in_temp = below("/private/var/folders") && depth > 6 && dir.iter().nth(6).is_some_and(|n| n == "T");
+    depth <= 2 && !is_project(&dir)
+        || depth <= 1
+        || (["/System", "/Library", "/Applications", "/private/var", "/private/etc", "/usr", "/opt"].into_iter().any(below) && !in_temp)
+        || (!is_project(&dir) && holds_projects(&dir))
 }
 
 fn holds_projects(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().take(1000).any(|e| is_project(&e.path())))
 }
 
+pub fn repository(dir: &Path, home: &Path) -> Option<PathBuf> {
+    dir.ancestors().take_while(|d| !home.starts_with(d)).find(|d| is_project(d)).map(Into::into)
+}
+
 /// The repository around the working directory, or else the directory itself.
-fn project(cwd: &Path, home: &Path) -> Option<String> {
-    let around = cwd.ancestors().take_while(|d| !home.starts_with(d)).find(|d| is_project(d));
-    let dir = around.unwrap_or(cwd);
+pub fn project(cwd: &Path, home: &Path) -> Option<String> {
+    let around = repository(cwd, home);
+    let dir = around.as_deref().unwrap_or(cwd);
     (!dir.as_os_str().is_empty() && !is_too_broad(dir, home)).then(|| on_volume(dir)).flatten()
+}
+
+/// Whether a shell command returns while something it started keeps going.
+pub fn leaves_something_running(command: &str) -> bool {
+    let c = command.trim_end();
+    c.contains("nohup ") || c.contains("& disown") || (c.ends_with('&') && !c.ends_with("&&"))
 }
 
 /// Where common tools keep downloads and builds without being told to. Paths
@@ -312,33 +360,84 @@ fn tool_folders<'a>(command: &'a str, home: &'a Path) -> impl Iterator<Item = Pa
         .map(|folder| home.join(folder))
 }
 
-/// Folders outside the project that a shell command names, or that its tools
-/// are known to fill. A rough reading: missing one only means its growth counts
-/// as unsure.
-pub fn targets(command: &str, cwd: &Path, home: &Path) -> Vec<Target> {
-    const MAX: usize = 32;
-    let command = command.replace("${HOME}", "~").replace("$HOME", "~");
-    let mut found: Vec<Target> = Vec::new();
-    let words = command
-        .split(|c: char| c.is_whitespace() || ";&|()<>\"'`=,".contains(c))
-        .filter(|w| w.contains('/') && !w.contains("://") && !w.contains(['$', '*', '?', '{']))
-        .take(MAX);
-    for word in words {
-        let path = match word.strip_prefix("~/") {
-            Some(rest) => home.join(rest),
-            None => cwd.join(word),
-        };
-        for target in target(&tidy(&path), home) {
-            if !found.contains(&target) {
-                found.push(target);
+/// What a shell command says about where it works. A rough reading: whatever
+/// it misses only counts as unsure.
+#[derive(Debug, Default)]
+pub struct Reading {
+    /// Places it is expected to write to.
+    pub writes: Vec<Target>,
+    /// Existing places it mentions, perhaps only to read them.
+    pub mentions: Vec<Target>,
+}
+
+/// The command without the text it passes along in `<<END` blocks.
+fn without_heredocs(command: &str) -> String {
+    let mut end: Option<String> = None;
+    let keep = |line: &&str| {
+        if let Some(word) = &end {
+            if line.trim() == word {
+                end = None;
             }
+            return false;
+        }
+        let word = line.split_once("<<").filter(|(_, rest)| !rest.starts_with('<')).map(|(_, rest)| {
+            let quoted = rest.trim_start_matches(['-', ' ']);
+            quoted.trim_start_matches(['\'', '"', '\\']).chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<String>()
+        });
+        end = word.filter(|w| !w.is_empty());
+        true
+    };
+    command.lines().filter(keep).collect::<Vec<_>>().join("\n")
+}
+
+pub fn reading(command: &str, cwd: &Path, home: &Path) -> Reading {
+    const MAX: usize = 32;
+    let command = without_heredocs(&command.replace("${HOME}", "~").replace("$HOME", "~"));
+    let mut found = Reading::default();
+    let add = |list: &mut Vec<Target>, path: Option<String>, reach: Reach| {
+        if let Some(target) = path.map(|path| Target { path, reach }).filter(|t| list.len() < MAX && !list.contains(t)) {
+            list.push(target);
+        }
+    };
+    let mut dir = cwd.to_path_buf();
+    for part in command.split(['\n', ';', '&', '|', '(', ')']) {
+        let mut words = part.split(|c: char| c.is_whitespace() || "<>\"'`=,".contains(c)).filter(|w| !w.is_empty()).peekable();
+        let moves = words.next_if(|w| ["cd", "pushd"].contains(w)).is_some();
+        for (i, word) in words.enumerate() {
+            let is_path = word.contains('/') || word == ".." || word == "~" || (moves && i == 0);
+            if !is_path || word.contains("://") || word.contains(['$', '*', '?', '{']) {
+                continue;
+            }
+            let path = tidy(&match word.strip_prefix("~").filter(|rest| rest.is_empty() || rest.starts_with('/')) {
+                Some(rest) => home.join(rest.trim_start_matches('/')),
+                None => dir.join(word),
+            });
+            if moves && i == 0 && path.is_dir() {
+                add(&mut found.writes, project(&path, home), Reach::Whole);
+                dir = path;
+                continue;
+            }
+            let Some(parent) = path.parent() else { continue };
+            if path.symlink_metadata().is_ok() {
+                let (place, reach) = match path.is_dir() {
+                    true if !is_too_broad(&path, home) => (path.as_path(), Reach::Whole),
+                    true => (path.as_path(), Reach::Loose),
+                    false => (parent, Reach::Loose),
+                };
+                add(&mut found.mentions, on_volume(place), reach);
+                continue;
+            }
+            // Something it may create: a file lands in the folder around it, a
+            // new folder shows up under its first missing name.
+            if parent.is_dir() {
+                add(&mut found.writes, on_volume(parent).filter(|p| !p.is_empty()), Reach::Loose);
+            }
+            let first_missing = path.ancestors().find(|p| p.parent().is_some_and(Path::is_dir));
+            add(&mut found.writes, first_missing.and_then(on_volume), Reach::Whole);
         }
     }
-    for path in tool_folders(&command, home).filter(|p| p.is_dir()).filter_map(|p| on_volume(&p)) {
-        let target = Target { path, exact: false };
-        if !found.contains(&target) {
-            found.push(target);
-        }
+    for path in tool_folders(&command, home).filter(|p| p.is_dir()) {
+        add(&mut found.writes, on_volume(&path), Reach::Cache);
     }
     found
 }
@@ -355,17 +454,4 @@ fn tidy(path: &Path) -> PathBuf {
         }
         out
     })
-}
-
-fn target(path: &Path, home: &Path) -> Vec<Target> {
-    let exact = |dir: &Path| on_volume(dir).map(|path| Target { path, exact: true });
-    let whole = |dir: &Path| on_volume(dir).map(|path| Target { path, exact: false });
-    if path.is_dir() {
-        return if is_too_broad(path, home) { exact(path) } else { whole(path) }.into_iter().collect();
-    }
-    // A file, or something the command may create: a loose file lands in the
-    // folder that exists, a new folder shows up under its first missing name.
-    let Some(there) = path.ancestors().skip(1).find(|p| p.is_dir()) else { return Vec::new() };
-    let first_missing = path.ancestors().find(|p| p.parent() == Some(there)).filter(|p| !p.exists());
-    exact(there).into_iter().chain(first_missing.and_then(whole)).collect()
 }

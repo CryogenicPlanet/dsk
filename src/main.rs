@@ -1,5 +1,6 @@
 mod account;
 mod alerts;
+mod blame;
 mod client;
 mod daemon;
 mod error;
@@ -15,6 +16,7 @@ mod setup;
 mod spread;
 mod store;
 mod sys;
+mod transcripts;
 #[cfg(test)]
 mod tests;
 
@@ -84,6 +86,15 @@ enum Command {
     /// Every agent session, by how much space it still holds
     Agents {
         #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Which agent sessions made a folder's files, going by their transcripts
+    ///
+    /// Also covers sessions from before `dsk setup`.
+    Blame {
+        #[arg(default_value = "/")]
+        path: PathBuf,
+        #[arg(short = 'n', long, default_value_t = 15)]
         limit: usize,
     },
     /// When agents are told about the space they added
@@ -220,11 +231,19 @@ fn run(cli: Cli) -> Result<()> {
         (Some(Command::Setup { agents, remove }), _) => return setup::run(&agents, !remove),
         (Some(Command::Alerts { every, below, off, reset }), _) => return set_alerts(every, below, off, reset, cli.json),
         (Some(Command::Session { id }), _) => {
-            let id = id.or_else(hook::Agent::current_session);
-            let id = id.ok_or_else(|| error::Error::Usage("which session? `dsk agents` lists them".into()))?;
+            let id = id.map_or_else(hook::current_session, Ok)?;
             ask(Request::Session { id })
         }
         (Some(Command::Agents { .. }), _) => ask(Request::Agents),
+        (Some(Command::Blame { path, limit }), _) => {
+            let blame = blame::run(&path, limit, |r| if direct { daemon::answer_unindexed(r) } else { client::ask(r) })?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&blame)?);
+            } else {
+                render::blame(&blame);
+            }
+            return Ok(());
+        }
         (Some(Command::Why), _) => return render::why(cli.json),
         (None, None) if cli.tree.is_none() => return render::overview(cli.json),
         (None, None) => look(Path::new("/"), 20, false),
@@ -250,7 +269,7 @@ fn run(cli: Cli) -> Result<()> {
         Response::Status(s) => render::status(&s),
         Response::Session(s) => render::session(&s),
         Response::Agents(a) => render::agents(a, shown),
-        Response::Ok | Response::Note(_) => println!("ok"),
+        Response::Ok | Response::Note(_) | Response::Heavy(_) => println!("ok"),
         Response::Busy { .. } | Response::Error { .. } => {}
     }
     Ok(())

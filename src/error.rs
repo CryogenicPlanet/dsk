@@ -12,7 +12,7 @@ pub enum Error {
     Watch,
     #[error("saved index is unusable: {0}")]
     BadIndex(&'static str),
-    #[error("no agent session {0} is recorded; `dsk agents` lists them")]
+    #[error("no recorded agent session, or more than one, matches {0}; `dsk agents` lists them")]
     NoSession(String),
     #[error("this command runs in a sandbox that blocks dsk's background process; run dsk outside the sandbox")]
     Sandboxed,

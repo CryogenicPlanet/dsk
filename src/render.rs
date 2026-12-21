@@ -3,7 +3,7 @@
 use crate::client;
 use crate::daemon::VOLUME;
 use crate::error::{Context, Error, Result};
-use crate::proto::{Agents, Branch, Files, Grow, List, Place, Request, Response, Session, Status, Tree};
+use crate::proto::{Agents, Blame, Branch, Files, Grow, List, Place, Request, Response, Session, Status, Tree};
 use crate::sys;
 use serde::Serialize;
 use std::io::IsTerminal;
@@ -53,7 +53,11 @@ fn age(secs: i64) -> String {
     }
 }
 
+/// A path to show. Names can hold anything, so they are kept from moving the
+/// cursor, or from looking like more than a name to an agent.
 pub fn nice(path: &str) -> String {
+    let path: String = path.chars().map(|c| if c.is_control() || c == '`' { '?' } else { c }).collect();
+    let path = path.as_str();
     let home = std::env::var("HOME").unwrap_or_default();
     match path.strip_prefix(&home) {
         Some("") if !home.is_empty() => "~".into(),
@@ -105,7 +109,8 @@ fn branches(b: &Branch, indent: &str, whole: u64) {
         let end = i + 1 == last;
         let filled = (c.row.on_disk as f64 / whole.max(1) as f64 * BAR as f64).round() as usize;
         let bar = format!("{}{}", "█".repeat(filled.min(BAR)), dim(&"░".repeat(BAR.saturating_sub(filled))));
-        let name = c.row.path.rsplit('/').next().unwrap_or_default();
+        let shown = nice(&c.row.path);
+        let name = shown.rsplit('/').next().unwrap_or_default();
         let twig = dim(&format!("{indent}{}", if end { "└─ " } else { "├─ " }));
         println!("{:>9}  {:>9}  {bar}  {twig}{name}", size(c.row.on_disk), size(c.row.frees));
         branches(c, &format!("{indent}{}", if end { "   " } else { "│  " }), whole);
@@ -164,8 +169,8 @@ pub fn session(s: &Session) {
 
 /// How much of the ids to show so that each still names one session. Ids that
 /// begin with the time look alike for longer.
-fn short_id(all: &[Session]) -> usize {
-    let mut ids: Vec<&str> = all.iter().map(|s| s.id.as_str()).collect();
+fn short_id<'a>(all: impl Iterator<Item = &'a str>) -> usize {
+    let mut ids: Vec<&str> = all.collect();
     ids.sort_unstable();
     let common = |w: &[&str]| w[0].chars().zip(w[1].chars()).take_while(|(a, b)| a == b).count();
     ids.windows(2).map(|w| common(w) + 1).max().unwrap_or(0).max(8)
@@ -179,7 +184,7 @@ pub fn agents(a: Agents, limit: usize) {
         return;
     }
     all.sort_by_key(|s| std::cmp::Reverse((s.holds, s.unsure)));
-    let width = short_id(&all);
+    let width = short_id(all.iter().map(|s| s.id.as_str()));
     println!("{}", dim(&format!("{:>9}  {:>9}  {:>7}  {:<11}  {:<width$}  FOLDER", "HOLDS", "UNSURE", "ACTIVE", "AGENT", "SESSION")));
     for s in all.iter().take(limit) {
         let active = if s.running { "now".into() } else { age(now - s.seen) };
@@ -188,6 +193,43 @@ pub fn agents(a: Agents, limit: usize) {
     }
     let holds = all.iter().map(|s| s.holds).sum();
     println!("{} held by {} sessions; `dsk session <id>` shows where", bold(&size(holds)), all.len());
+}
+
+/// Titles come from other programs' files, so they must stay on their line.
+fn one_line(text: &str, limit: usize) -> String {
+    let clean: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    if clean.chars().count() <= limit { clean } else { clean.chars().take(limit - 1).chain(['…']).collect() }
+}
+
+pub fn blame(b: &Blame) {
+    println!("{} in {}", bold(&size(b.total)), bold(&nice(&b.path)));
+    if !b.culprits.is_empty() {
+        let width = short_id(b.culprits.iter().map(|c| c.id.as_str()));
+        println!("\n{}", dim(&format!("{:>9}  {:>9}  {:<12}  {:<11}  {:<width$}  MOSTLY IN", "LIKELY", "MAYBE", "LAST ADDED", "AGENT", "SESSION")));
+        for c in &b.culprits {
+            let id: String = c.id.chars().take(width).collect();
+            let place = c.places.first().map_or(String::new(), |p| nice(&p.path));
+            let title = c.title.as_ref().map_or(String::new(), |t| dim(&format!("  {}", one_line(t, 50))));
+            let last = if c.last > 0 { sys::date(c.last) } else { String::new() };
+            let maybe = dim(&format!("{:>9}", if c.maybe > 0 { size(c.maybe) } else { "-".into() }));
+            println!("{:>9}  {maybe}  {last:<12}  {:<11}  {id:<width$}  {place}{title}", size(c.likely), c.agent);
+        }
+    }
+    let likely = b.total.saturating_sub(b.maybe + b.unknown);
+    println!();
+    println!("{:>9}  likely made by the agent sessions above", bold(&format!("{:>9}", size(likely))));
+    println!("{:>9}  maybe: made where they had been working, or by one of several", size(b.maybe));
+    println!("{:>9}  made while no session was working there, as far as transcripts show", size(b.unknown));
+    for p in &b.unknown_places {
+        println!("{}", dim(&format!("           {:>9}  {}", size(p.bytes), nice(&p.path))));
+    }
+    if b.not_read > b.total / 100 {
+        println!("{:>9}  in small folders, not checked", size(b.not_read));
+    }
+    if b.unreadable > 0 {
+        println!("{:>9}  folders could not be read", b.unreadable);
+    }
+    println!("{}", dim("worked out from file dates and transcripts, so check before you delete"));
 }
 
 pub fn status(s: &Status) {

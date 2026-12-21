@@ -4,8 +4,10 @@
 //! judged by where it happened and which sessions were running a command then:
 //!
 //! * certain: inside the session's own scratch folder
-//! * likely: inside its project, or a folder its running command names
-//! * unsure: elsewhere, while it was running something
+//! * likely: inside its project, a folder its command made, or a cache its
+//!   command fills
+//! * unsure: elsewhere while it was running something, or in its project while
+//!   it was not
 //!
 //! Another session with an equal claim turns "likely" into "unsure". Blaming
 //! the wrong agent is worse than admitting doubt: it might delete the files.
@@ -18,10 +20,12 @@ const MINUTE: i64 = 60;
 const DAY: i64 = 24 * 60 * MINUTE;
 /// How long a project keeps counting as a session's after its last command.
 /// Covers builds and servers it left running in the background.
-const CLAIM_LASTS: i64 = 30 * MINUTE;
+pub const CLAIM_LASTS: i64 = 30 * MINUTE;
 /// A command whose end was never reported stops counting after this.
 const ACTION_LASTS: i64 = 2 * 60 * MINUTE;
 const FORGET_AFTER: i64 = 30 * DAY;
+/// How long the two halves of a move may be apart.
+const MOVE_LASTS: i64 = 10 * MINUTE;
 const MAX_PLACES: usize = 4000;
 
 /// Changes outside a command's folders are read a moment after it ends.
@@ -34,6 +38,10 @@ pub struct Change {
     pub path: String,
     pub bytes: i64,
     pub tree: bool,
+    /// The folder's inode, which stays the same when it is renamed.
+    pub ino: u64,
+    /// The same folder is still known under another name: it is being moved.
+    pub moved: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -43,16 +51,34 @@ struct Held {
     tree: bool,
 }
 
-/// A folder a command names. `exact`: only files directly inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    /// Everything inside, because the command works there or makes the folder.
+    Whole,
+    /// Files directly inside a folder that others use too.
+    Loose,
+    /// Everything inside a tool's cache, which others use too.
+    Cache,
+}
+
+/// A place a command is expected to write to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
     pub path: String,
-    pub exact: bool,
+    pub reach: Reach,
+}
+
+impl Target {
+    pub fn covers(&self, path: &str) -> bool {
+        if self.reach == Reach::Loose { self.path == path } else { within(&self.path, path) }
+    }
 }
 
 #[derive(Debug, Clone)]
 struct Action {
     since: i64,
+    project: Option<String>,
     ended: Option<i64>,
     targets: Vec<Target>,
 }
@@ -91,6 +117,9 @@ pub struct Session {
     untold: BTreeMap<String, u64>,
     #[serde(skip)]
     actions: BTreeMap<String, Action>,
+    /// A command returned but left something running.
+    #[serde(default)]
+    left_running: bool,
 }
 
 /// Who a session is, as its hooks report it. Paths are relative to the volume.
@@ -119,12 +148,29 @@ pub struct Ledger {
     sessions: BTreeMap<String, Session>,
     #[serde(skip)]
     pub unsaved: bool,
+    /// Folders on the move, by inode, seen at only one of their two names yet.
+    #[serde(skip)]
+    moving: BTreeMap<u64, Moving>,
 }
 
-enum Verdict {
+/// What sessions held in a folder that disappeared, or where it reappeared.
+struct Moving {
+    at: i64,
+    state: Half,
+}
+
+enum Half {
+    Gone(Vec<(String, Held)>),
+    Back(String),
+}
+
+/// Whose a change is. `Shared`: several have an equal claim. `Elsewhere`: they
+/// were running something, but not in this place.
+pub enum Verdict {
     Certain(String),
     Likely(String),
-    Unsure(Vec<String>),
+    Shared(Vec<String>),
+    Elsewhere(Vec<String>),
     Nobody,
 }
 
@@ -139,7 +185,7 @@ fn outermost(sorted: Vec<&String>) -> Vec<String> {
 }
 
 /// A folder and everything above it.
-fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+pub fn ancestors(path: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(path), |p| p.rsplit_once('/').map(|(up, _)| up))
 }
 
@@ -167,6 +213,19 @@ fn is_background_noise(path: &str) -> bool {
         Some(first) => !tool(first),
         None => true,
     }
+}
+
+fn worth_reading<'a>(places: impl Iterator<Item = &'a String>, targets: &'a [Target]) -> Vec<String> {
+    // Reading everything below home for one loose file is not worth it.
+    let small = |t: &&Target| t.reach != Reach::Loose || t.path.matches('/').count() >= 2;
+    let mut all: Vec<&String> = places.chain(targets.iter().filter(small).map(|t| &t.path)).collect();
+    all.sort();
+    outermost(all)
+}
+
+/// Folders to read before a command starts.
+pub fn scopes_of(who: &Who, targets: &[Target]) -> Vec<String> {
+    worth_reading(who.project.iter().chain(&who.scratch), targets)
 }
 
 impl Session {
@@ -201,12 +260,8 @@ impl Session {
 
     /// Folders to read before judging what its latest command did.
     pub fn scopes(&self, action: &str) -> Vec<String> {
-        // Reading everything below home for one loose file is not worth it.
-        let small = |t: &&Target| !t.exact || t.path.matches('/').count() >= 2;
-        let targets = self.actions.get(action).into_iter().flat_map(|a| &a.targets).filter(small).map(|t| &t.path);
-        let mut all: Vec<&String> = self.roots.keys().chain(&self.scratch).chain(targets).collect();
-        all.sort();
-        outermost(all)
+        let targets = self.actions.get(action).map_or(&[][..], |a| &a.targets);
+        worth_reading(self.roots.keys().chain(&self.scratch), targets)
     }
 
     fn add(&mut self, change: &Change, bytes: u64, certain: bool) {
@@ -217,9 +272,9 @@ impl Session {
         *self.untold.entry(change.path.clone()).or_default() += bytes;
     }
 
-    /// Takes up to `bytes` off what is held at one folder; returns how much.
-    fn take(&mut self, path: &str, bytes: u64) -> u64 {
-        let Some(held) = self.held.get_mut(path) else { return 0 };
+    /// Takes up to `bytes` off what is held at one folder; returns what it took.
+    fn take(&mut self, path: &str, bytes: u64) -> Held {
+        let Some(held) = self.held.get_mut(path) else { return Held::default() };
         let likely = held.likely.min(bytes);
         let certain = held.certain.min(bytes - likely);
         held.likely -= likely;
@@ -227,39 +282,64 @@ impl Session {
         if held.likely + held.certain == 0 {
             self.held.remove(path);
         }
-        if let Some(untold) = self.untold.get_mut(path) {
-            *untold = untold.saturating_sub(likely + certain);
-        }
-        self.untold.retain(|_, bytes| *bytes > 0);
-        likely + certain
+        lower(&mut self.untold, path, likely + certain);
+        Held { certain, likely, tree: true }
     }
 
-    /// Forgets everything at or below a deleted folder; returns how much.
-    fn drop_below(&mut self, path: &str) -> u64 {
-        let before = self.holds();
-        self.held.retain(|p, _| !within(path, p));
-        self.unsure.retain(|p, _| !within(path, p));
-        self.untold.retain(|p, _| !within(path, p));
-        before - self.holds()
+    /// Forgets everything at or below a deleted folder; returns what it held.
+    fn drop_below(&mut self, path: &str) -> Held {
+        remove_below(&mut self.unsure, path);
+        remove_below(&mut self.untold, path);
+        remove_below(&mut self.held, path).into_iter().fold(Held { tree: true, ..Held::default() }, |sum, h| Held {
+            certain: sum.certain + h.certain,
+            likely: sum.likely + h.likely,
+            tree: true,
+        })
     }
 
     /// Merges the deepest folders into their parents when there are too many.
     fn trim(&mut self) {
-        while self.held.len() > MAX_PLACES {
-            let deepest = self.held.keys().map(|p| p.matches('/').count()).max().unwrap_or(0);
-            if deepest == 0 {
-                return;
-            }
-            let (deep, mut rest): (BTreeMap<_, _>, BTreeMap<_, _>) =
-                std::mem::take(&mut self.held).into_iter().partition(|(p, _)| p.matches('/').count() == deepest);
-            for (path, h) in deep {
-                let parent = path.rsplit_once('/').map_or("", |(p, _)| p).to_string();
-                let into: &mut Held = rest.entry(parent).or_default();
-                into.certain += h.certain;
-                into.likely += h.likely;
-                into.tree = true;
-            }
-            self.held = rest;
+        trim(&mut self.held, |into, h| {
+            into.certain += h.certain;
+            into.likely += h.likely;
+            into.tree = true;
+        });
+        trim(&mut self.unsure, |into, bytes| *into += bytes);
+        trim(&mut self.untold, |into, bytes| *into += bytes);
+    }
+}
+
+fn lower(map: &mut BTreeMap<String, u64>, path: &str, bytes: u64) {
+    if let Some(there) = map.get_mut(path) {
+        *there = there.saturating_sub(bytes);
+        if *there == 0 {
+            map.remove(path);
+        }
+    }
+}
+
+/// Removes a folder and everything in it. Names in it sort between `path/` and
+/// `path0`, since `0` follows the slash.
+fn remove_below<T>(map: &mut BTreeMap<String, T>, path: &str) -> Vec<T> {
+    let inside: Vec<String> = if path.is_empty() {
+        map.keys().cloned().collect()
+    } else {
+        map.range(format!("{path}/")..format!("{path}0")).map(|(p, _)| p.clone()).chain([path.to_string()]).collect()
+    };
+    inside.iter().filter_map(|p| map.remove(p)).collect()
+}
+
+fn trim<T: Default>(map: &mut BTreeMap<String, T>, merge: impl Fn(&mut T, T)) {
+    while map.len() > MAX_PLACES {
+        let deepest = map.keys().map(|p| p.matches('/').count()).max().unwrap_or(0);
+        if deepest == 0 {
+            return;
+        }
+        let (deep, rest): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(map).into_iter().partition(|(p, _)| p.matches('/').count() == deepest);
+        *map = rest;
+        for (path, value) in deep {
+            let parent = path.rsplit_once('/').map_or("", |(p, _)| p).to_string();
+            merge(map.entry(parent).or_default(), value);
         }
     }
 }
@@ -269,7 +349,7 @@ impl Ledger {
         self.sessions.get(id)
     }
 
-    /// Finds a session by its id or the start of it.
+    /// Finds a session by its id or the start of it, if that names only one.
     pub fn find(&self, id: &str) -> Option<(&String, &Session)> {
         self.sessions.get_key_value(id).or_else(|| {
             let mut matches = self.sessions.iter().filter(|(k, _)| k.starts_with(id));
@@ -301,10 +381,12 @@ impl Ledger {
     }
 
     /// A command starts.
-    pub fn begin(&mut self, who: &Who, action: &str, targets: Vec<Target>, now: i64) {
+    pub fn begin(&mut self, who: &Who, action: &str, targets: Vec<Target>, background: bool, now: i64) {
         self.seen(who, now);
+        // Its end can overtake its start when the disk is being read.
         if let Some(s) = self.sessions.get_mut(&who.session) {
-            s.actions.insert(action.into(), Action { since: now, ended: None, targets });
+            s.left_running |= background;
+            s.actions.entry(action.into()).or_insert(Action { since: now, project: who.project.clone(), ended: None, targets });
         }
     }
 
@@ -313,8 +395,9 @@ impl Ledger {
     pub fn end(&mut self, session: &str, action: &str, enough: impl Fn(u64) -> Option<u64>, now: i64) -> Option<Note> {
         let s = self.sessions.get_mut(session)?;
         s.seen = now;
-        if let Some(a) = s.actions.get_mut(action) {
-            a.ended = Some(now);
+        if !action.is_empty() {
+            let unknown = Action { since: now, project: None, ended: None, targets: Vec::new() };
+            s.actions.entry(action.into()).or_insert(unknown).ended = Some(now);
         }
         s.actions.retain(|_, a| a.ran_lately(now));
         let (added, holds) = (s.untold.values().sum(), s.holds());
@@ -331,6 +414,7 @@ impl Ledger {
     pub fn idle(&mut self, session: &str, background: bool, now: i64) {
         if let Some(s) = self.sessions.get_mut(session) {
             s.actions.values_mut().filter(|a| a.ended.is_none()).for_each(|a| a.ended = Some(now));
+            s.left_running = background;
             if !background {
                 s.roots.clear();
             }
@@ -349,83 +433,164 @@ impl Ledger {
         outermost(all)
     }
 
-    fn judge(&self, path: &str, now: i64) -> Verdict {
-        let own = |(id, s): &(&String, &Session)| path.split('/').any(|part| part == id.as_str()) || s.scratch.iter().any(|d| within(d, path));
-        if let Some((id, _)) = self.sessions.iter().find(own) {
-            return Verdict::Certain(id.clone());
+    /// Works out whose a change in a folder is.
+    pub fn judge(&self, path: &str, now: i64) -> Verdict {
+        #[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+        enum Kind {
+            /// A place others use too.
+            Open,
+            Named,
+            Project,
+            Own,
         }
         struct Claim<'a> {
             id: &'a String,
             depth: usize,
-            by_project: bool,
-            running: bool,
+            kind: Kind,
+            active: bool,
         }
         let mut claims: Vec<Claim> = Vec::new();
-        let mut running = Vec::new();
+        let mut running: Vec<&String> = Vec::new();
         for (id, s) in &self.sessions {
-            if s.actions.values().any(|a| a.ran_lately(now)) {
-                running.push(id.clone());
+            let ran = s.actions.values().any(|a| a.ran_lately(now));
+            if ran {
+                running.push(id);
             }
-            let project = s.roots.iter().filter(|(r, at)| now - **at < CLAIM_LASTS && within(r, path)).map(|(r, _)| r.len()).max();
-            let names = |t: &&Target| if t.exact { t.path == path } else { within(&t.path, path) };
-            let recent = s.actions.values().filter(|a| a.ran_lately(now));
-            let target = recent.flat_map(|a| &a.targets).filter(names).map(|t| t.path.len()).max();
-            if let Some(depth) = project.max(target) {
-                claims.push(Claim { id, depth, by_project: project.is_some(), running: s.running(now) });
+            let named_after_it = ancestors(path).find(|up| up.rsplit('/').next() == Some(id.as_str())).map(str::len);
+            let own = s.scratch.iter().filter(|d| within(d, path)).map(String::len).max().max(named_after_it);
+            let recently = s.roots.iter().filter(|(_, at)| now - **at < CLAIM_LASTS).map(|(r, _)| r);
+            // A build can take longer than that.
+            let busy_in = s.actions.values().filter(|a| a.runs(now)).filter_map(|a| a.project.as_ref());
+            let project = recently.chain(busy_in).filter(|r| within(r, path)).map(String::len).max();
+            let targets = || s.actions.values().filter(|a| a.ran_lately(now)).flat_map(|a| &a.targets).filter(|t| t.covers(path));
+            let named = targets().filter(|t| t.reach == Reach::Whole).map(|t| t.path.len()).max();
+            let open = targets().filter(|t| t.reach != Reach::Whole).map(|t| t.path.len()).max();
+            // Apps write to their own folders whatever a command names.
+            let noise = own.is_none() && project.is_none() && (named.is_some() || open.is_some()) && is_background_noise(path);
+            let best = [(own, Kind::Own), (project, Kind::Project), (named, Kind::Named), (open, Kind::Open)];
+            if let Some((Some(depth), kind)) = best.into_iter().find(|(depth, _)| depth.is_some()).filter(|_| !noise) {
+                claims.push(Claim { id, depth, kind, active: ran || s.left_running });
             }
         }
-        if claims.is_empty() {
-            return if running.is_empty() || is_background_noise(path) { Verdict::Nobody } else { Verdict::Unsure(running) };
-        }
-        // An agent started by another agent's command does the writing; the
-        // other one only waits for it.
-        let waiting: Vec<&String> = claims.iter().filter(|c| c.running).filter_map(|c| self.sessions.get(c.id)?.parent.as_ref()).collect();
+        // An agent whose only command started another agent is waiting for it,
+        // and the other one does the writing.
+        let waits_for = |child: &String| {
+            let child = self.sessions.get(child)?;
+            let parent = child.parent.as_ref()?;
+            let mut busy = self.sessions.get(parent)?.actions.values().filter(|a| a.runs(now)).peekable();
+            (busy.peek().is_some() && busy.all(|a| a.since <= child.started)).then_some(parent)
+        };
+        let waiting: Vec<&String> = running.iter().filter_map(|id| waits_for(id)).collect();
         claims.retain(|c| !waiting.contains(&c.id));
-        // Naming someone else's project in a command does not make it yours.
-        if claims.iter().any(|c| c.by_project) && claims.iter().any(|c| !c.by_project) && claims.len() > 1 {
-            return Verdict::Unsure(claims.iter().map(|c| c.id.clone()).collect());
+        running.retain(|id| !waiting.contains(id));
+        let ids = |of: &[&String]| of.iter().map(|id| (*id).clone()).collect::<Vec<_>>();
+        if claims.is_empty() {
+            return if running.is_empty() || is_background_noise(path) { Verdict::Nobody } else { Verdict::Elsewhere(ids(&running)) };
         }
+        let everyone: Vec<&String> = claims.iter().map(|c| c.id).collect();
+        // Naming someone else's project in a command does not make it yours.
+        let contested = claims.iter().any(|c| c.kind == Kind::Project) && claims.iter().any(|c| c.kind < Kind::Project);
         let deepest = claims.iter().map(|c| c.depth).max().unwrap_or(0);
         claims.retain(|c| c.depth == deepest);
-        if claims.iter().any(|c| c.running) {
-            claims.retain(|c| c.running);
-        }
         match &claims[..] {
+            [one] if one.kind == Kind::Own => Verdict::Certain(one.id.clone()),
+            _ if contested => Verdict::Shared(ids(&everyone)),
+            // Anyone running a command could have written there.
+            [one] if one.kind == Kind::Open && running.iter().any(|id| *id != one.id) => Verdict::Shared(ids(&running)),
+            // Between its commands, with nothing left running, someone else is
+            // just as likely.
+            [one] if !one.active => Verdict::Elsewhere(vec![one.id.clone()]),
             [one] => Verdict::Likely(one.id.clone()),
-            many => Verdict::Unsure(many.iter().map(|c| c.id.clone()).collect()),
+            many => Verdict::Shared(many.iter().map(|c| c.id.clone()).collect()),
         }
     }
 
     /// Credits changes to sessions. While `replaying` changes made before the
     /// daemon started, additions are nobody's: who ran what then is unknown.
     pub fn apply(&mut self, changes: Vec<Change>, replaying: bool, now: i64) {
-        for c in changes.into_iter().filter(|c| c.bytes < 0 || !replaying) {
+        for c in changes {
             if self.sessions.is_empty() {
                 return;
             }
             self.unsaved = true;
             let bytes = c.bytes.unsigned_abs();
-            match (c.bytes > 0, self.judge(&c.path, now)) {
-                (true, Verdict::Certain(id)) => self.with(&id, |s| s.add(&c, bytes, true)),
-                (true, Verdict::Likely(id)) => self.with(&id, |s| s.add(&c, bytes, false)),
-                (true, Verdict::Unsure(ids)) => {
+            if c.bytes < 0 {
+                let actor = match self.judge(&c.path, now) {
+                    Verdict::Certain(id) | Verdict::Likely(id) => Some(id),
+                    _ => None,
+                };
+                let (took, rest) = self.remove(&c, bytes, actor.as_deref());
+                match self.moving.remove(&c.ino).filter(|_| c.tree) {
+                    Some(Moving { state: Half::Back(path), .. }) => self.give_back(&path, took),
+                    _ => {
+                        if let Some(id) = actor {
+                            self.with(&id, |s| s.freed += rest);
+                        }
+                        if c.tree {
+                            self.moving.insert(c.ino, Moving { at: now, state: Half::Gone(took) });
+                        }
+                    }
+                }
+                continue;
+            }
+            if c.tree && self.is_moving(&c) {
+                match self.moving.remove(&c.ino).map(|m| m.state) {
+                    Some(Half::Gone(took)) => self.give_back(&c.path, took),
+                    _ => drop(self.moving.insert(c.ino, Moving { at: now, state: Half::Back(c.path) })),
+                }
+                continue;
+            }
+            if replaying {
+                continue;
+            }
+            match self.judge(&c.path, now) {
+                Verdict::Certain(id) => self.with(&id, |s| s.add(&c, bytes, true)),
+                Verdict::Likely(id) => self.with(&id, |s| s.add(&c, bytes, false)),
+                Verdict::Shared(ids) | Verdict::Elsewhere(ids) => {
                     for id in ids {
                         self.with(&id, |s| *s.unsure.entry(c.path.clone()).or_default() += bytes);
                     }
                 }
-                (true, Verdict::Nobody) => {}
-                (false, verdict) => {
-                    let actor = match verdict {
-                        Verdict::Certain(id) | Verdict::Likely(id) => Some(id),
-                        _ => None,
-                    };
-                    let rest = self.remove(&c, bytes, actor.as_deref());
-                    if let Some(id) = actor {
-                        self.with(&id, |s| s.freed += rest);
-                    }
-                }
+                Verdict::Nobody => {}
             }
         }
+        self.moving.retain(|_, m| now - m.at < MOVE_LASTS);
+    }
+
+    /// Whether a folder that appeared was only renamed.
+    pub fn is_moving(&self, c: &Change) -> bool {
+        c.moved || self.moving.get(&c.ino).is_some_and(|m| matches!(m.state, Half::Gone(_)))
+    }
+
+    /// What sessions held in a folder follows it to its new name. Nothing was
+    /// added by that.
+    fn give_back(&mut self, path: &str, took: Vec<(String, Held)>) {
+        for (id, h) in took {
+            self.with(&id, |s| {
+                let held = s.held.entry(path.into()).or_default();
+                held.certain += h.certain;
+                held.likely += h.likely;
+                held.tree = true;
+            });
+        }
+    }
+
+    /// Lowers what sessions hold to what is really there. Needed after changes
+    /// that nobody saw, such as deletions just before a crash.
+    pub fn check(&mut self, there: impl Fn(&str, bool) -> u64) {
+        for s in self.sessions.values_mut() {
+            for (path, h) in &mut s.held {
+                let real = there(path, h.tree);
+                h.certain = h.certain.min(real);
+                h.likely = h.likely.min(real - h.certain);
+            }
+            s.held.retain(|_, h| h.certain + h.likely > 0);
+            s.unsure.iter_mut().for_each(|(path, bytes)| *bytes = (*bytes).min(there(path, true)));
+            s.unsure.retain(|_, bytes| *bytes > 0);
+            let held = &s.held;
+            s.untold.retain(|path, _| held.contains_key(path));
+        }
+        self.unsaved = true;
     }
 
     fn with(&mut self, id: &str, f: impl FnOnce(&mut Session)) {
@@ -436,34 +601,37 @@ impl Ledger {
     }
 
     /// Space is gone, whoever deleted it, so nobody holds it any more. Returns
-    /// the part that no session had added.
-    fn remove(&mut self, change: &Change, bytes: u64, actor: Option<&str>) -> u64 {
+    /// what was taken from whom, and the part that no session had added.
+    fn remove(&mut self, change: &Change, bytes: u64, actor: Option<&str>) -> (Vec<(String, Held)>, u64) {
         let mut rest = bytes;
+        let mut took: Vec<(String, Held)> = Vec::new();
         if change.tree {
-            let dropped: u64 = self.sessions.values_mut().map(|s| s.drop_below(&change.path)).sum();
-            rest = rest.saturating_sub(dropped);
+            took.extend(self.sessions.iter_mut().map(|(id, s)| (id.clone(), s.drop_below(&change.path))));
+            rest = rest.saturating_sub(took.iter().map(|(_, h)| h.certain + h.likely).sum());
         }
         for s in self.sessions.values_mut() {
-            let holder = ancestors(&change.path).find(|p| s.unsure.contains_key(*p));
-            if let Some(b) = holder.and_then(|p| s.unsure.get_mut(p)) {
-                *b = b.saturating_sub(rest);
+            if let Some(holder) = ancestors(&change.path).find(|p| s.unsure.contains_key(*p)) {
+                lower(&mut s.unsure, holder, rest);
             }
-            s.unsure.retain(|_, b| *b > 0);
         }
         // Whoever acted most likely removed their own files.
-        let mut ids: Vec<String> = self.sessions.keys().cloned().collect();
+        let mut ids: Vec<&String> = self.sessions.keys().collect();
         ids.sort_by_key(|id| Some(id.as_str()) != actor);
+        let ids: Vec<String> = ids.into_iter().cloned().collect();
         for (i, folder) in ancestors(&change.path).enumerate() {
             for id in &ids {
                 let Some(s) = self.sessions.get_mut(id).filter(|_| rest > 0) else { continue };
                 // Above the folder itself, only a session that added that
                 // whole tree can have added what was in here.
                 if i == 0 || s.held.get(folder).is_some_and(|h| h.tree) {
-                    rest -= s.take(folder, rest);
+                    let h = s.take(folder, rest);
+                    rest -= h.certain + h.likely;
+                    took.push((id.clone(), h));
                 }
             }
         }
-        rest
+        took.retain(|(_, h)| h.certain + h.likely > 0);
+        (took, rest)
     }
 
     pub fn forget_old(&mut self, now: i64) {

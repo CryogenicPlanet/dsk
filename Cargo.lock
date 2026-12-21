@@ -126,6 +126,7 @@ dependencies = [
  "clap",
  "libc",
  "lz4_flex",
+ "memchr",
  "rustc-hash",
  "serde",
  "serde_json",

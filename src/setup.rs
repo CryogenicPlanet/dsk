@@ -5,7 +5,8 @@ use crate::hook::Agent;
 use crate::render::nice;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const PI_EXTENSION: &str = include_str!("pi-extension.ts");
@@ -15,10 +16,20 @@ fn command(exe: &str, agent: Agent) -> String {
     format!("'{}'{}", exe.replace('\'', r"'\''"), arguments(agent))
 }
 
-/// Ends every command of ours, wherever dsk is installed. The `|| true` keeps
-/// an uninstalled dsk from failing anything.
+/// Ends every command of ours, wherever dsk is installed. The last part keeps
+/// an uninstalled dsk from failing anything. Antigravity wants an object.
 fn arguments(agent: Agent) -> String {
-    format!(" hook {} 2>/dev/null || true", agent.id())
+    let otherwise = if agent == Agent::Antigravity { "echo '{}'" } else { "true" };
+    format!(" hook {} 2>/dev/null || {otherwise}", agent.id())
+}
+
+/// Whether a command is one we wrote, and not another tool's that looks alike.
+fn is_ours(handler: &Value, agent: Agent) -> bool {
+    let command = handler.get("command").and_then(Value::as_str).unwrap_or_default();
+    // The first version ended every agent's commands the same way.
+    let program = [arguments(agent), format!(" hook {} 2>/dev/null || true", agent.id())].iter().find_map(|end| command.strip_suffix(end.as_str()));
+    let quoted = program.and_then(|p| p.strip_prefix('\'')?.strip_suffix('\'')).map(|p| p.replace(r"'\''", ""));
+    quoted.is_some_and(|p| !p.contains('\'') && Path::new(&p).file_name().is_some_and(|n| n == NAME))
 }
 
 /// Event, tools it is limited to, and timeout in seconds.
@@ -57,8 +68,24 @@ fn handler(exe: &str, agent: Agent, timeout: u32) -> Value {
 pub fn edit_shared(file: &mut Map<String, Value>, exe: &str, agent: Agent, install: bool) -> Result<()> {
     let bad = || Error::Usage(format!("the hooks for {} have an unexpected shape, so nothing was changed", agent.id()));
     let events = if agent == Agent::Codex { CODEX } else { CLAUDE };
-    let ours = arguments(agent);
-    let is_ours = |h: &Value| h.get("command").and_then(Value::as_str).is_some_and(|c| c.ends_with(&ours));
+    let is_ours = |h: &Value| is_ours(h, agent);
+    let group = |matcher: &Option<&str>, timeout: u32| {
+        let mut group = Map::new();
+        if let Some(matcher) = matcher {
+            group.insert("matcher".into(), (*matcher).into());
+        }
+        group.insert("hooks".into(), json!([handler(exe, agent, timeout)]));
+        Value::Object(group)
+    };
+    // Codex remembers approvals by position, so hooks that are fine stay put.
+    let present = |(event, groups): (&String, &Value)| {
+        let ours: Vec<&Value> = groups.as_array()?.iter().filter(|g| g.get("hooks").and_then(Value::as_array).is_some_and(|l| l.iter().any(is_ours))).collect();
+        (!ours.is_empty()).then(|| events.iter().any(|(e, m, t)| e == event && ours == [&group(m, *t)]))
+    };
+    let found: Vec<bool> = file.get("hooks").and_then(Value::as_object).into_iter().flatten().filter_map(present).collect();
+    if install && found.len() == events.len() && found.iter().all(|fine| *fine) {
+        return Ok(());
+    }
     let hooks = file.entry("hooks").or_insert_with(|| json!({})).as_object_mut().ok_or_else(bad)?;
     for groups in hooks.values_mut() {
         groups.as_array_mut().ok_or_else(bad)?.retain_mut(|group| match group.get_mut("hooks").and_then(Value::as_array_mut) {
@@ -71,13 +98,8 @@ pub fn edit_shared(file: &mut Map<String, Value>, exe: &str, agent: Agent, insta
     }
     if install {
         for (event, matcher, timeout) in events {
-            let mut group = Map::new();
-            if let Some(matcher) = matcher {
-                group.insert("matcher".into(), (*matcher).into());
-            }
-            group.insert("hooks".into(), json!([handler(exe, agent, *timeout)]));
             let groups = hooks.entry(*event).or_insert_with(|| json!([]));
-            groups.as_array_mut().ok_or_else(bad)?.push(Value::Object(group));
+            groups.as_array_mut().ok_or_else(bad)?.push(group(matcher, *timeout));
         }
     }
     let added_empty = |event: &String| events.iter().any(|(e, _, _)| e == event);
@@ -89,10 +111,18 @@ pub fn edit_shared(file: &mut Map<String, Value>, exe: &str, agent: Agent, insta
 }
 
 /// Antigravity keeps each tool's hooks under a name of its own.
-pub fn edit_antigravity(file: &mut Map<String, Value>, exe: &str, install: bool) {
+pub fn edit_antigravity(file: &mut Map<String, Value>, exe: &str, install: bool) -> Result<()> {
+    let flat = |entry: &Value| entry.get("hooks").and_then(Value::as_array).cloned().unwrap_or_else(|| vec![entry.clone()]);
+    let ours = |events: &Value| {
+        let entries: Vec<&Value> = events.as_object().into_iter().flatten().filter_map(|(_, e)| e.as_array()).flatten().collect();
+        !entries.is_empty() && entries.into_iter().flat_map(flat).all(|h| is_ours(&h, Agent::Antigravity))
+    };
+    if file.get(NAME).is_some_and(|there| !ours(there)) {
+        return Err(Error::Usage("there are other hooks named dsk, so nothing was changed".into()));
+    }
     if !install {
         file.shift_remove(NAME);
-        return;
+        return Ok(());
     }
     let events: Map<String, Value> = ANTIGRAVITY
         .iter()
@@ -106,6 +136,27 @@ pub fn edit_antigravity(file: &mut Map<String, Value>, exe: &str, install: bool)
         })
         .collect();
     file.insert(NAME.into(), Value::Object(events));
+    Ok(())
+}
+
+/// The numbers in a JSON text as written, and how many keys it has.
+fn outline(text: &str) -> (Vec<String>, usize) {
+    let (mut in_string, mut escaped) = (false, false);
+    let bare: String = text
+        .chars()
+        .filter(|c| {
+            let inside = in_string;
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = in_string,
+                '"' => in_string = !in_string,
+                _ => {}
+            }
+            !inside && *c != '"'
+        })
+        .collect();
+    let numbers = bare.split(|c: char| c.is_whitespace() || ",:[]{}".contains(c)).filter(|w| w.starts_with(|c: char| c == '-' || c.is_ascii_digit()));
+    (numbers.map(Into::into).collect(), bare.matches(':').count())
 }
 
 /// The indentation a JSON file already uses.
@@ -117,6 +168,10 @@ fn indent(text: &str) -> &str {
 
 pub fn rewrite(old: &str, edit: impl FnOnce(&mut Map<String, Value>) -> Result<()>) -> Result<String> {
     let mut file: Map<String, Value> = if old.trim().is_empty() { Map::new() } else { serde_json::from_str(old)? };
+    // A key given twice, or a number too long to hold, would come out changed.
+    if !old.trim().is_empty() && outline(old) != outline(&serde_json::to_string(&file)?) {
+        return Err(Error::Usage("it has repeated keys or unusual numbers that would be lost, so nothing was changed".into()));
+    }
     edit(&mut file)?;
     let mut out = Vec::new();
     let format = serde_json::ser::PrettyFormatter::with_indent(indent(old).as_bytes());
@@ -134,13 +189,22 @@ fn replace(path: &Path, old: Option<&str>, new: &str) -> Result<bool> {
         return Ok(false);
     }
     let what = || format!("writing {}", path.display());
-    let tmp = path.with_extension("dsk-tmp");
-    std::fs::write(&tmp, new).context(what())?;
-    if let Ok(meta) = std::fs::metadata(path) {
-        std::fs::set_permissions(&tmp, meta.permissions()).context(what())?;
+    let tmp = path.with_extension(format!("dsk-tmp-{}", std::process::id()));
+    let written = (|| {
+        // Settings can hold keys, so nobody else may read the copy.
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).context(what())?;
+        file.write_all(new.as_bytes()).and_then(|()| file.sync_all()).context(what())?;
+        let mode = std::fs::metadata(path).map_or(0o644, |m| m.permissions().mode());
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).context(what())?;
+        if read(path)?.as_deref() != old {
+            return Err(Error::Usage(format!("{} was just changed by something else; run it again", path.display())));
+        }
+        std::fs::rename(&tmp, path).context(what())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path).context(what())?;
-    Ok(true)
+    written.map(|()| true)
 }
 
 fn read(path: &Path) -> Result<Option<String>> {
@@ -172,9 +236,16 @@ fn files(agent: Agent, home: &Path) -> Vec<PathBuf> {
 
 fn edit(agent: Agent, path: &Path, exe: &str, install: bool) -> Result<bool> {
     // Follow a link, so a file kept in a dotfiles folder stays there.
+    if path.is_symlink() && !path.exists() {
+        return Err(Error::Usage(format!("{} is a link to a missing file, so nothing was changed", path.display())));
+    }
     let path = &path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let old = read(path)?;
     if agent == Agent::Pi {
+        let first = PI_EXTENSION.lines().next();
+        if old.as_ref().is_some_and(|o| o.lines().next() != first) {
+            return Err(Error::Usage(format!("{} is not from dsk, so nothing was changed", path.display())));
+        }
         if !install {
             return Ok(old.is_some() && std::fs::remove_file(path).context(path.display().to_string()).map(|()| true)?);
         }
@@ -188,10 +259,7 @@ fn edit(agent: Agent, path: &Path, exe: &str, install: bool) -> Result<bool> {
         return Ok(false);
     }
     let new = rewrite(old.as_deref().unwrap_or("{}"), |file| match agent {
-        Agent::Antigravity => {
-            edit_antigravity(file, exe, install);
-            Ok(())
-        }
+        Agent::Antigravity => edit_antigravity(file, exe, install),
         _ => edit_shared(file, exe, agent, install),
     })?;
     replace(path, old.as_deref(), &new)

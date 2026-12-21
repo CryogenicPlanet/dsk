@@ -13,9 +13,10 @@ bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
 lz4_flex = "0.11"
+memchr = "2"
 rustc-hash = "2"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 thiserror = "2"
 
 [lints.rust]

@@ -4,7 +4,7 @@
 //! its children's, so one reverse pass over the arrays sums every subtree.
 
 use crate::account::Accounts;
-use crate::history::History;
+use crate::history::{History, Moved};
 #[cfg(test)]
 use crate::scan::Known;
 use crate::scan::{Listing, MeasuredFiles, Scanned};
@@ -101,6 +101,9 @@ fn fingerprint(s: &Shared) -> u64 {
     (s.clone, s.ino, s.sectors, s.nlink, s.refcnt).hash(&mut h);
     h.finish()
 }
+
+/// Smaller folders that move count as new until their old name is re-read.
+const WORTH_TRACING: u64 = 1 << 20;
 
 /// Above this many new directories, recomputing beats patching.
 const PATCH_MAX: usize = 20_000;
@@ -277,7 +280,7 @@ impl Index {
         let i = id as usize;
         let grew = listing.own.fresh as i64 - self.own[i].fresh as i64;
         if grew != 0 {
-            self.history.record(&self.path(id), grew, false, now);
+            self.history.record(&self.path(id), grew, None, now);
         }
         let before = self.own[i];
         self.store(id, listing);
@@ -318,9 +321,23 @@ impl Index {
         records.retain(|_| keep.next().unwrap_or(false));
         let base = self.len() as NodeId;
         self.insert(Scanned { records, roots: wanted.iter().filter(|w| **w).count() });
-        for (i, bytes) in fresh.into_iter().enumerate().filter(|(i, b)| wanted[*i] && *b != 0) {
-            self.history.record(&self.path(base + renumbered[i]), bytes as i64, true, now);
+        let grown: Vec<(NodeId, u64)> =
+            fresh.into_iter().enumerate().filter(|(i, b)| wanted[*i] && *b != 0).map(|(i, b)| (base + renumbered[i], b)).collect();
+        let elsewhere = self.known_elsewhere(&grown, base);
+        for (id, bytes) in grown {
+            let ino = self.ino[id as usize];
+            self.history.record(&self.path(id), bytes as i64, Some(Moved { ino, elsewhere: elsewhere.contains(&ino) }), now);
         }
+    }
+
+    /// Which new folders were moved here from a place that has not been re-read
+    /// yet. Looks through all folders, so only for ones worth it.
+    fn known_elsewhere(&self, grown: &[(NodeId, u64)], base: NodeId) -> FxHashSet<u64> {
+        let large: FxHashSet<u64> = grown.iter().filter(|(_, b)| *b >= WORTH_TRACING).map(|(id, _)| self.ino[*id as usize]).collect();
+        if large.is_empty() {
+            return large;
+        }
+        (0..base).filter(|id| large.contains(&self.ino[*id as usize]) && !self.is_dead(*id)).map(|id| self.ino[id as usize]).collect()
     }
 
     /// Newly consumed space in a directory and everything below it.
@@ -364,7 +381,7 @@ impl Index {
             self.dead += 1;
         }
         if fresh != 0 {
-            self.history.record(&path, -(fresh as i64), true, now);
+            self.history.record(&path, -(fresh as i64), Some(Moved { ino: self.ino[id as usize], elsewhere: false }), now);
         }
     }
 
