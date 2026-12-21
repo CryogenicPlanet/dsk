@@ -20,12 +20,21 @@ disk=/System/Volumes/Data
 dir="$(cd "${1:-$disk}" && pwd)"
 [ "$dir" = / ] && dir=$disk
 if [ "$dir" = "$disk" ]; then
-  name="Whole disk" runs="${RUNS:-1}" warmup=0 unit=second probe="$HOME/.dsk-demo-$$"
+  name="Whole disk" runs="${RUNS:-1}" warmup=0 unit=s probe="$HOME/.dsk-demo-$$"
 else
-  name="$(basename "$dir")" runs="${RUNS:-5}" warmup=1 unit=millisecond probe="$dir/.dsk-demo-$$"
+  name="$(basename "$dir")" runs="${RUNS:-5}" warmup=1 unit=ms probe="$dir/.dsk-demo-$$"
 fi
 command -v hyperfine >/dev/null || { echo "Install hyperfine first: brew install hyperfine"; exit 1; }
 command -v dsk >/dev/null || { echo "Install dsk first: curl -fsSL https://dsk.slop.cryo.wtf/install | bash"; exit 1; }
+
+# hyperfine picks minutes for find, which would show dsk as 0.0. Version 1 names units differently.
+if hyperfine --help | grep -q -- --metrics; then
+  unit=(--metrics "time_wall_clock:$unit")
+elif [ "$unit" = s ]; then
+  unit=(--time-unit second)
+else
+  unit=(--time-unit millisecond)
+fi
 
 cd "$dir"
 trap 'rm -f "$probe"' EXIT
@@ -33,7 +42,7 @@ trap 'rm -f "$probe"' EXIT
 # Whether dsk has read the disk once and has seen the latest changes in this folder.
 caught_up() { dsk --json ls . 2>/dev/null | grep -q '"catching_up":false'; }
 # find, du and then the dsk command given. -i because find and du fail on folders they may not read.
-race() { hyperfine -N -i -u "$unit" --runs "$runs" -n "find" "find -x . -type f -size +100M" -n "du" "du -shx ." "$@"; }
+race() { hyperfine -N -i "${unit[@]}" --runs "$runs" -n "find" "find -x . -type f -size +100M" -n "du" "du -shx ." "$@"; }
 title() { printf '\n\033[1m%s\033[0m\n\n' "$*"; }
 
 for wait in $(seq 1 90); do
