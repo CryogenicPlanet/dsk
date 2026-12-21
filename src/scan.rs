@@ -4,7 +4,7 @@ use crate::index::{Big, NodeId, Own, Shared};
 use crate::sys::{self, Buffer, Entry, Kind};
 use bytemuck::{Pod, Zeroable};
 use rustc_hash::FxHashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -301,22 +301,39 @@ fn steal(queue: &Queue, local: &mut Vec<Job>) -> bool {
     }
 }
 
-/// Lists many known directories in parallel, keeping input order.
+/// Lists many known directories in parallel using dynamic work-stealing,
+/// keeping input order so one huge folder cannot stall a batch.
 pub fn list_many(dirs: &[(Vec<u8>, u64)], dev: i32, known: Known<'_>) -> Vec<Listing> {
-    if dirs.len() < 16 {
+    if dirs.len() < 4 {
         let mut buf = sys::buffer();
         return dirs.iter().map(|(p, ino)| list(p, *ino, dev, known, &mut buf)).collect();
     }
-    std::thread::scope(|s| {
-        let workers: Vec<_> = dirs
-            .chunks(dirs.len().div_ceil(THREADS))
-            .map(|chunk| {
-                s.spawn(move || {
+    let threads = dirs.len().min(if dirs.len() >= 64 { 6 } else { THREADS });
+    let next = AtomicUsize::new(0);
+    let parts: Vec<Vec<(usize, Listing)>> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
                     let mut buf = sys::buffer();
-                    chunk.iter().map(|(p, ino)| list(p, *ino, dev, known, &mut buf)).collect::<Vec<_>>()
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Relaxed);
+                        if i >= dirs.len() {
+                            return local;
+                        }
+                        let (p, ino) = &dirs[i];
+                        local.push((i, list(p, *ino, dev, known, &mut buf)));
+                    }
                 })
             })
             .collect();
-        workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
-    })
+        workers.into_iter().flat_map(|w| w.join().ok()).collect()
+    });
+    let mut out: Vec<Option<Listing>> = (0..dirs.len()).map(|_| None).collect();
+    for part in parts {
+        for (i, listing) in part {
+            out[i] = Some(listing);
+        }
+    }
+    out.into_iter().map(|l| l.unwrap_or_default()).collect()
 }
