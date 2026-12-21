@@ -771,11 +771,15 @@ impl Engine {
         let catching_up = !self.inbox.lock().history_done;
         Ok(match request {
             Request::Status => Response::Status(self.status(live, catching_up)),
-            Request::List { .. } | Request::Tree { .. } | Request::Heavy { .. } => {
+            Request::List { .. } | Request::Tree { .. } => {
                 let id = self.find(live, folder(&request).unwrap_or_default())?;
                 View::new(&mut live.index, "")
                     .and_then(|v| v.answer(id, &request, catching_up))
                     .ok_or_else(|| Error::Daemon("totals are missing".into()))?
+            }
+            Request::Heavy { path, limit } => {
+                let id = self.find(live, &path)?;
+                Response::Heavy(heavy(&live.index, "", id, limit))
             }
             Request::Grow { path, seconds, limit } => Response::Grow(self.grow(live, &path, seconds, limit, catching_up)?),
             Request::Files { path, limit } => Response::Files(self.files(live, &path, limit)?),
@@ -797,9 +801,10 @@ impl Engine {
     fn end(&self, session: &str, action: &str, note: bool) -> Response {
         let scopes = lock(&self.ledger).get(session).map(|s| s.scopes(action)).unwrap_or_default();
         self.read_changes(&scopes);
-        let space = sys::space(&self.volume_path()).ok();
-        let alerts = alerts::read_or_default(&self.paths.alerts());
-        let enough = |holds| space.as_ref().filter(|_| note).and_then(|s| alerts.threshold(s, holds));
+        let check = note && lock(&self.ledger).get(session).is_some_and(ledger::Session::has_untold);
+        let space = check.then(|| sys::space(&self.volume_path()).ok()).flatten();
+        let alerts = check.then(|| alerts::read_or_default(&self.paths.alerts()));
+        let enough = |holds| space.as_ref().zip(alerts.as_ref()).and_then(|(s, a)| a.threshold(s, holds));
         let note = lock(&self.ledger).end(session, action, enough, sys::now());
         if note.is_some() {
             // For agents whose sandbox only lets them read the saved copy.
@@ -1096,25 +1101,6 @@ impl<'a> View<'a> {
         }
     }
 
-    fn heavy(&self, top: NodeId, limit: usize) -> Heavy {
-        let mut inside = vec![false; self.index.len()];
-        let mut found: Vec<(u64, NodeId)> = Vec::new();
-        // Parents come before their children.
-        for n in top..self.index.len() as NodeId {
-            let i = n as usize;
-            let up = self.index.parent[i];
-            inside[i] = !self.index.is_dead(n) && (n == top || (up != NONE && inside[up as usize]));
-            let alloc = if inside[i] { self.index.own_of(n).alloc } else { 0 };
-            if alloc > 0 {
-                found.push((alloc, n));
-            }
-        }
-        found.sort_unstable_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
-        let left_out = found.iter().skip(limit).map(|(bytes, _)| bytes).sum();
-        let folders = found.iter().take(limit).map(|(_, n)| self.row(*n).path).collect();
-        Heavy { path: self.row(top).path, folders, left_out }
-    }
-
     /// Up to `limit` children per folder, leaving out those below `floor`.
     fn branch(&self, id: NodeId, depth: usize, limit: usize, floor: u64) -> Branch {
         let (shown, rest): (Vec<_>, Vec<_>) = match depth {
@@ -1137,10 +1123,36 @@ impl<'a> View<'a> {
                 let floor = (self.weight(id) / 200).max(1);
                 Some(Response::Tree(Tree { root: self.branch(id, *depth, *limit, floor), catching_up }))
             }
-            Request::Heavy { limit, .. } => Some(Response::Heavy(self.heavy(id, *limit))),
             _ => None,
         }
     }
+}
+
+fn format_path(index: &Index, prefix: &str, n: NodeId) -> String {
+    let rel = index.path(n);
+    if rel.is_empty() && !prefix.is_empty() { prefix.into() } else { format!("{prefix}{}", show(&rel)) }
+}
+
+/// Top folders by their own files' allocated size, without needing `Accounts`.
+fn heavy(index: &Index, prefix: &str, top: NodeId, limit: usize) -> Heavy {
+    let mut found: Vec<(u64, NodeId)> = Vec::new();
+    let mut stack = vec![top];
+    while let Some(n) = stack.pop() {
+        stack.extend(index.children(n));
+        let alloc = index.own_alloc[n as usize];
+        if alloc > 0 {
+            found.push((alloc, n));
+        }
+    }
+    if limit > 0 && found.len() > limit {
+        found.select_nth_unstable_by_key(limit, |(bytes, _)| std::cmp::Reverse(*bytes));
+        found[..limit].sort_unstable_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+    } else if limit > 0 {
+        found.sort_unstable_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
+    }
+    let left_out = found.iter().skip(limit).map(|(bytes, _)| bytes).sum();
+    let folders = found.iter().take(limit).map(|(_, n)| format_path(index, prefix, *n)).collect();
+    Heavy { path: format_path(index, prefix, top), folders, left_out }
 }
 
 /// The folder a request can be answered for without the index.
@@ -1166,6 +1178,9 @@ pub fn answer_unindexed(request: &Request) -> Result<Response> {
     }
     let mut index = Index::from_scan(records, 0, sys::now());
     let prefix = path.strip_prefix(VOLUME).unwrap_or(path);
+    if let Request::Heavy { limit, .. } = request {
+        return Ok(Response::Heavy(heavy(&index, prefix, ROOT, *limit)));
+    }
     View::new(&mut index, prefix).and_then(|v| v.answer(ROOT, request, false)).ok_or_else(unsupported)
 }
 

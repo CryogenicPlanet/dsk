@@ -199,9 +199,16 @@ pub fn read_dir(path: &[u8], dev: i32, buf: &mut Buffer, mut each: impl FnMut(En
 /// For each file in a folder: when it was put there, and its share of the
 /// blocks it uses together with its clones and hard links.
 pub fn arrivals(path: &[u8], buf: &mut Buffer, mut each: impl FnMut(i64, u64)) -> io::Result<()> {
-    let c = cstr(path)?;
-    // SAFETY: valid C string; the descriptor is owned by `Fd`.
-    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if path.contains(&0) {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    buf.path.clear();
+    buf.path.extend_from_slice(path);
+    buf.path.push(0);
+    // SAFETY: NUL-terminated path without interior NULs; the descriptor is owned by `Fd`.
+    let fd = unsafe {
+        libc::open(buf.path.as_ptr().cast(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+    };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }

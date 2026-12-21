@@ -569,11 +569,43 @@ impl Index {
     /// Which new folders were moved here from a place that has not been re-read
     /// yet. Looks through all folders, so only for ones worth it.
     fn known_elsewhere(&self, grown: &[(NodeId, u64)], base: NodeId) -> FxHashSet<u64> {
-        let large: FxHashSet<u64> = grown.iter().filter(|(_, b)| *b >= WORTH_TRACING).map(|(id, _)| self.ino[*id as usize]).collect();
-        if large.is_empty() {
-            return large;
+        let mut wanted: Vec<u64> =
+            grown.iter().filter(|(_, b)| *b >= WORTH_TRACING).map(|(id, _)| self.ino[*id as usize]).collect();
+        if wanted.is_empty() {
+            return FxHashSet::default();
         }
-        (0..base).filter(|id| large.contains(&self.ino[*id as usize]) && !self.is_dead(*id)).map(|id| self.ino[id as usize]).collect()
+        let inos = &self.ino[..base as usize];
+        let mut found = FxHashSet::default();
+        if wanted.len() == 1 {
+            let target = wanted[0];
+            if inos.iter().enumerate().any(|(i, &ino)| ino == target && !self.is_dead(i as NodeId)) {
+                found.insert(target);
+            }
+            return found;
+        }
+        wanted.sort_unstable();
+        wanted.dedup();
+        if wanted.len() <= 8 {
+            for (i, &ino) in inos.iter().enumerate() {
+                if wanted.contains(&ino) && !self.is_dead(i as NodeId) {
+                    found.insert(ino);
+                    if found.len() == wanted.len() {
+                        break;
+                    }
+                }
+            }
+            return found;
+        }
+        let large: FxHashSet<u64> = wanted.into_iter().collect();
+        for (i, &ino) in inos.iter().enumerate() {
+            if large.contains(&ino) && !self.is_dead(i as NodeId) {
+                found.insert(ino);
+                if found.len() == large.len() {
+                    break;
+                }
+            }
+        }
+        found
     }
 
     /// Newly consumed space in a directory and everything below it.
