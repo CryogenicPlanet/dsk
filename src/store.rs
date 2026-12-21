@@ -223,7 +223,7 @@ fn read_v2(mut input: impl Read) -> std::io::Result<(Index, JournalId)> {
     let measured = Arc::new(r.pods::<Measured>()?.into_iter().map(|m| (m.ino, m)).collect());
 
     let n = parent.len();
-    if old_names.len() != n || old_own.len() != n {
+    if old_names.len() != n || old_own.len() != n || shared.iter().any(|s| (s.dir as usize) >= n) {
         return Err(bad());
     }
     let mut names = Vec::with_capacity(raw_names.len());

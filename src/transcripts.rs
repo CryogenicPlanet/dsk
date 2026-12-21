@@ -435,7 +435,7 @@ pub fn in_parallel_with<T: Sync, R: Send, S>(
 
 /// Every command that may have run between two times, oldest first.
 pub fn commands(transcripts: &[Transcript], since: i64, until: i64, home: &Path) -> Vec<Ran> {
-    let active: Vec<&Transcript> = transcripts.iter().filter(|t| t.written >= since).collect();
+    let active: Vec<&Transcript> = transcripts.iter().filter(|t| t.written + LONGEST >= since).collect();
     // One left out for being unreadable only makes its files count as unknown.
     let read = in_parallel(&active, READERS, |t| read(t, since, until, home).unwrap_or_default());
     // Resumed and forked sessions start with a copy of the earlier transcript.

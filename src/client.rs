@@ -49,7 +49,11 @@ fn start(paths: &Paths) -> Result<()> {
 }
 
 pub fn start_if_stopped(paths: &Paths) -> Result<()> {
-    if UnixStream::connect(paths.socket()).is_ok() { Ok(()) } else { start(paths) }
+    match UnixStream::connect(paths.socket()) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Ok(()),
+        Err(_) => start(paths),
+    }
 }
 
 /// Says something to a running daemon. Gives up rather than hold up an agent;

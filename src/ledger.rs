@@ -258,6 +258,10 @@ impl Session {
         self.actions.values().any(|a| a.runs(now))
     }
 
+    pub fn has_untold(&self) -> bool {
+        !self.untold.is_empty()
+    }
+
     /// Folders to read before judging what its latest command did.
     pub fn scopes(&self, action: &str) -> Vec<String> {
         let targets = self.actions.get(action).map_or(&[][..], |a| &a.targets);

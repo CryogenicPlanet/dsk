@@ -68,7 +68,7 @@ pub fn nice(path: &str) -> String {
 
 fn catching_up_note(catching_up: bool) {
     if catching_up {
-        println!("{}", dim("still replaying changes made while dsk was not running; numbers may shift"));
+        println!("{}", dim("still catching up with a lot of changes; numbers may shift"));
     }
 }
 
