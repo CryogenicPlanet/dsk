@@ -22,7 +22,7 @@ dir="$(cd "${1:-$disk}" && pwd)"
 if [ "$dir" = "$disk" ]; then
   name="Whole disk" runs="${RUNS:-1}" warmup=0 unit=s probe="$HOME/.dsk-demo-$$"
 else
-  name="$(basename "$dir")" runs="${RUNS:-5}" warmup=1 unit=ms probe="$dir/.dsk-demo-$$"
+  name="$(basename "$dir")" runs="${RUNS:-5}" warmup=2 unit=ms probe="$dir/.dsk-demo-$$"
 fi
 command -v hyperfine >/dev/null || { echo "Install hyperfine first: brew install hyperfine"; exit 1; }
 command -v dsk >/dev/null || { echo "Install dsk first: curl -fsSL https://dsk.slop.cryo.wtf/install | bash"; exit 1; }
