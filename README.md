@@ -146,7 +146,8 @@ code, run `./bench.sh ~/code`.
 ## How it works
 
 1. The first scan uses `getattrlistbulk`, which returns the attributes of many files in one call, along with
-   which clones belong together. It uses 4 threads, and 8 more if they're mostly waiting for the SSD.
+   which clones belong together. It uses 4 to 12 threads: more while they
+   wait for the SSD, fewer when they get in each other's way.
 2. A background process keeps every folder's totals in memory and re-reads only the folders that FSEvents
    reports. When it restarts, it loads its saved index and replays the FSEvents journal.
 3. Before each answer, it writes a marker file and waits for the event. Events arrive in order, so by then it
@@ -156,7 +157,7 @@ FSEvents says nothing about a file that's still being written, so `dsk` also che
 over 32 MB itself.
 
 Your first command starts the background process, so it has the same access to your files as your terminal. It
-uses about 300 MB of memory for 9 million files. Nothing leaves your Mac.
+uses about 250 MB of memory for 9 million files. Nothing leaves your Mac.
 
 ## Limits
 

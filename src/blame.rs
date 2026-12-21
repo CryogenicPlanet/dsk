@@ -197,9 +197,9 @@ pub fn replay<'a>(ran: &[&'a Ran], arrivals: &[Arrival], who: &mut impl FnMut(&R
 
 /// When the files directly inside a folder were put there. `None` if it cannot
 /// be read, or is gone by now.
-fn arrivals_in(folder: &str) -> Option<Vec<Arrival>> {
+fn arrivals_in(folder: &str, buf: &mut sys::Buffer) -> Option<Vec<Arrival>> {
     let mut by_time: BTreeMap<i64, u64> = BTreeMap::new();
-    sys::arrivals(folder.as_bytes(), |at, bytes| *by_time.entry(at).or_default() += bytes).ok()?;
+    sys::arrivals(folder.as_bytes(), buf, |at, bytes| *by_time.entry(at).or_default() += bytes).ok()?;
     let folder = folder.trim_start_matches('/');
     Some(by_time.into_iter().map(|(at, bytes)| Arrival { at, folder: folder.into(), bytes }).collect())
 }
@@ -225,7 +225,7 @@ pub fn run(path: &Path, limit: usize, ask: impl Fn(&Request) -> Result<Response>
         return Err(crate::error::Error::Daemon("answered a different question; run `dsk stop` and retry".into()));
     };
     let home = transcripts::home();
-    let read = transcripts::in_parallel(&heavy.folders, READERS, |f| arrivals_in(f));
+    let read = transcripts::in_parallel_with(&heavy.folders, READERS, sys::buffer, |buf, f| arrivals_in(f, buf));
     let unreadable = read.iter().filter(|r| r.is_none()).count();
     let mut arrivals: Vec<Arrival> = read.into_iter().flatten().flatten().collect();
     arrivals.sort_by_key(|a| a.at);

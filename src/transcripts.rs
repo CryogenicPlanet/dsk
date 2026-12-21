@@ -409,10 +409,23 @@ pub fn read(t: &Transcript, since: i64, until: i64, home: &Path) -> std::io::Res
 
 /// Runs `work` on every item, several at a time. The order is kept.
 pub fn in_parallel<T: Sync, R: Send>(items: &[T], threads: usize, work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    in_parallel_with(items, threads, || (), |(), item| work(item))
+}
+
+/// As `in_parallel`, with something each thread keeps between items.
+pub fn in_parallel_with<T: Sync, R: Send, S>(
+    items: &[T],
+    threads: usize,
+    start: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, &T) -> R + Sync,
+) -> Vec<R> {
     let next = Mutex::new(0usize..items.len());
     let take = || next.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next();
     let mut done: Vec<(usize, R)> = std::thread::scope(|s| {
-        let worker = || std::iter::from_fn(take).map(|i| (i, work(&items[i]))).collect::<Vec<_>>();
+        let worker = || {
+            let mut kept = start();
+            std::iter::from_fn(take).map(|i| (i, work(&mut kept, &items[i]))).collect::<Vec<_>>()
+        };
         let workers: Vec<_> = (0..threads.min(items.len())).map(|_| s.spawn(worker)).collect();
         workers.into_iter().flat_map(|w| w.join().unwrap_or_default()).collect()
     });

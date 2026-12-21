@@ -29,7 +29,10 @@ const SETTLE: Duration = Duration::from_secs(1);
 const SAVE_EVERY: Duration = Duration::from_secs(6 * 3600);
 const SAVE_SESSIONS_EVERY: Duration = Duration::from_secs(30);
 const POLL_BIG_FILES_EVERY: Duration = Duration::from_secs(30);
-const DROP_TOTALS_AFTER: Duration = Duration::from_secs(120);
+const RELEASE_MEMORY_EVERY: Duration = Duration::from_secs(60);
+/// Process background upkeep in small chunks so `in_flight` never holds
+/// thousands of directories hostage while a question waits.
+const TICK_CHUNK: usize = 64;
 /// Re-reading a directory this large on every event would burn CPU.
 const CROWDED: usize = 5000;
 const CROWDED_EVERY: Duration = Duration::from_secs(20);
@@ -80,6 +83,7 @@ struct Live {
     recheck: FxHashMap<Box<[u8]>, (Instant, Duration)>,
     crowded_read_at: FxHashMap<NodeId, Instant>,
     big_files_polled: Instant,
+    memory_released_at: Instant,
     /// Folders the background thread has taken but not applied yet. A question
     /// that covers them reads them itself instead of waiting.
     in_flight: Vec<Box<[u8]>>,
@@ -108,6 +112,7 @@ struct Engine {
     rescan: AtomicBool,
     last_answer_us: AtomicU64,
     next_marker: AtomicU64,
+    stale_markers: Mutex<Vec<u64>>,
 }
 
 /// `DSK_TRACE=1` logs where each answer's time goes.
@@ -176,6 +181,7 @@ pub fn run() -> Result<()> {
         rescan: AtomicBool::new(false),
         last_answer_us: AtomicU64::new(0),
         next_marker: AtomicU64::new(1),
+        stale_markers: Mutex::default(),
     });
     let server = Arc::clone(&engine);
     std::thread::spawn(move || {
@@ -203,8 +209,10 @@ fn serve(engine: &Engine, stream: UnixStream) {
         let Ok(mut json) = serde_json::to_string(&response) else { return };
         json.push('\n');
         if out.write_all(json.as_bytes()).is_err() {
+            engine.clean_markers();
             return;
         }
+        engine.clean_markers();
     }
 }
 
@@ -232,6 +240,7 @@ impl Engine {
             Some((index, id)) if Some(id) == journal => {
                 self.watch(index.event_id)?;
                 self.go_live(index);
+                sys::release_memory();
             }
             other => {
                 self.scan_everything(other.map(|(i, _)| i.history).unwrap_or_default())?;
@@ -287,6 +296,7 @@ impl Engine {
             recheck: FxHashMap::default(),
             crowded_read_at: FxHashMap::default(),
             big_files_polled: now,
+            memory_released_at: now,
             in_flight: Vec::new(),
             overtaken: FxHashSet::default(),
             last_question: now,
@@ -315,7 +325,7 @@ impl Engine {
         let mut index = Index::from_scan(records, since, sys::now());
         index.history = history;
         index.settle_shared();
-        index.shared.shrink_to_fit();
+        index.shrink_shared();
         eprintln!("scanned {} directories in {:.1}s", index.len(), started.elapsed().as_secs_f64());
         self.go_live(index);
         if let Some(live) = lock(&self.live).as_mut() {
@@ -327,8 +337,12 @@ impl Engine {
     }
 
     fn sample_free(&self, live: &mut Live) {
+        let now = sys::now();
+        if live.index.history.free.last().is_some_and(|(at, _)| now - at < 60) {
+            return;
+        }
         if let Ok(space) = sys::space(&self.volume_path()) {
-            live.index.history.sample_free(space.free, sys::now());
+            live.index.history.sample_free(space.free, now);
         }
     }
 
@@ -349,7 +363,12 @@ impl Engine {
 
     /// Credits what was just found to the agent sessions behind it.
     fn credit(&self, live: &mut Live) {
-        let changes = std::mem::take(&mut live.index.history.uncredited);
+        let mut changes = std::mem::take(&mut live.index.history.uncredited);
+        if !live.replayed {
+            // The saved index can be older than the sessions, so what it calls
+            // removed may have been replaced since. `caught_up` settles those.
+            changes.retain(|c| c.bytes > 0 || sys::lstat(&self.absolute(c.path.as_bytes())).is_err());
+        }
         if !changes.is_empty() {
             let mut ledger = lock(&self.ledger);
             for c in changes {
@@ -376,78 +395,129 @@ impl Engine {
     /// Background upkeep, about once a second. Reads folders without holding
     /// the lock, so a slow one never delays a question.
     fn tick(&self) {
-        let event_id;
-        let history_done;
-        let mut todo;
-        {
+        self.clean_markers();
+        let big_targets = {
             let mut guard = lock(&self.live);
             let Some(live) = guard.as_mut() else { return };
             self.sample_free(live);
-            if live.last_question.elapsed() > DROP_TOTALS_AFTER && live.index.accounts.take().is_some() {
+            if live.memory_released_at.elapsed() >= RELEASE_MEMORY_EVERY {
+                live.memory_released_at = Instant::now();
                 sys::release_memory();
             }
             if live.big_files_polled.elapsed() >= POLL_BIG_FILES_EVERY {
                 live.big_files_polled = Instant::now();
-                self.poll_big_files(live, None);
+                Some(self.collect_big_targets(live, None))
+            } else {
+                None
             }
-            let mut dirs = {
-                let mut inbox = self.inbox.lock();
-                event_id = inbox.last_id;
-                history_done = inbox.history_done;
-                std::mem::take(&mut inbox.dirs)
+        };
+        // Stat big files outside the lock so a slow poll never stalls a question.
+        if let Some(targets) = big_targets {
+            self.check_big_targets(targets);
+        }
+
+        let mut include_recheck = true;
+        while !self.stopping() {
+            let (event_id, history_done, more, mut todo) = {
+                let mut guard = lock(&self.live);
+                let Some(live) = guard.as_mut() else { return };
+                // Before taking the folders, so it cannot run ahead of them.
+                let history_done = self.inbox.lock().history_done;
+                let (dirs, event_id, more) = self.take_tick_dirs(live, include_recheck);
+                include_recheck = false;
+                if dirs.is_empty() {
+                    self.caught_up(live, event_id, history_done);
+                    return;
+                }
+                live.in_flight = dirs.keys().cloned().collect();
+                live.overtaken.clear();
+                (event_id, history_done, more, self.resolve(live, dirs, true))
             };
+            // Every folder is re-read at most twice, so this always ends.
+            let mut done = BTreeSet::new();
+            while !todo.is_empty() {
+                let (targets, measured) = {
+                    let guard = lock(&self.live);
+                    let Some(live) = guard.as_ref() else { return };
+                    (self.targets(live, &todo), Arc::clone(&live.index.measured))
+                };
+                let known = scan::Known { files: &measured, refresh: true };
+                let listings = scan::list_many(&targets, self.dev, known);
+                let (roots, mut again) = {
+                    let mut guard = lock(&self.live);
+                    let Some(live) = guard.as_mut() else { return };
+                    let current =
+                        todo.into_iter().zip(targets).zip(listings).filter(|((id, _), _)| !live.overtaken.contains(id)).collect();
+                    let (roots, again) = self.apply(live, current);
+                    self.credit(live);
+                    live.in_flight.extend(roots.iter().map(|r| self.relative_bytes(&r.path).into()));
+                    (roots, again)
+                };
+                if !roots.is_empty() {
+                    let scanned = scan::tree(roots, self.dev, known, &Progress::default());
+                    if let Some(live) = lock(&self.live).as_mut() {
+                        let links = scanned.records.iter().flat_map(|r| hardlinks(&r.listing)).collect();
+                        live.add(scanned);
+                        self.credit(live);
+                        again.extend(self.first_homes(live, links));
+                    }
+                }
+                again.retain(|id| done.insert(*id));
+                todo = again;
+            }
+            if let Some(live) = lock(&self.live).as_mut() {
+                live.in_flight.clear();
+                if !more {
+                    self.caught_up(live, event_id, history_done);
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+    }
+
+    /// Every change up to an event has been read.
+    fn caught_up(&self, live: &mut Live, event_id: u64, history_done: bool) {
+        live.index.event_id = live.index.event_id.max(event_id);
+        if history_done && !live.replayed {
+            live.replayed = true;
+            let index = &live.index;
+            lock(&self.ledger).check(|path, tree| match index.lookup(path.as_bytes(), |_| None) {
+                Lookup::Found(id) if tree => index.fresh_below(id),
+                Lookup::Found(id) => index.own_of(id).fresh,
+                // A crowded folder waits its turn, so this may just not be read yet.
+                Lookup::Above(_) if sys::lstat(&self.absolute(path.as_bytes())).is_ok() => u64::MAX,
+                Lookup::Above(_) => 0,
+            });
+        }
+    }
+
+    fn take_tick_dirs(&self, live: &Live, include_recheck: bool) -> (FxHashMap<Box<[u8]>, bool>, u64, bool) {
+        let mut dirs = FxHashMap::default();
+        let (event_id, more) = {
+            let mut inbox = self.inbox.lock();
+            let event_id = inbox.last_id;
+            if inbox.dirs.len() <= TICK_CHUNK {
+                dirs = std::mem::take(&mut inbox.dirs);
+                (event_id, false)
+            } else {
+                let keys: Vec<Box<[u8]>> = inbox.dirs.keys().take(TICK_CHUNK).cloned().collect();
+                for k in keys {
+                    if let Some(deep) = inbox.dirs.remove(&k) {
+                        dirs.insert(k, deep);
+                    }
+                }
+                (event_id, !inbox.dirs.is_empty())
+            }
+        };
+        if include_recheck && !live.recheck.is_empty() {
             let now = Instant::now();
             for (path, _) in live.recheck.iter().filter(|(_, (due, _))| *due <= now) {
                 dirs.entry(path.clone()).or_insert(false);
             }
-            live.in_flight = dirs.keys().cloned().collect();
-            live.overtaken.clear();
-            todo = self.resolve(live, dirs, true);
         }
-        // Every folder is re-read at most twice, so this always ends.
-        let mut done = BTreeSet::new();
-        while !todo.is_empty() {
-            let (targets, measured) = {
-                let guard = lock(&self.live);
-                let Some(live) = guard.as_ref() else { return };
-                (self.targets(live, &todo), Arc::clone(&live.index.measured))
-            };
-            let known = scan::Known { files: &measured, refresh: true };
-            let listings = scan::list_many(&targets, self.dev, known);
-            let (roots, mut again) = {
-                let mut guard = lock(&self.live);
-                let Some(live) = guard.as_mut() else { return };
-                let current = todo.into_iter().zip(targets).zip(listings).filter(|((id, _), _)| !live.overtaken.contains(id)).collect();
-                let (roots, again) = self.apply(live, current);
-                self.credit(live);
-                live.in_flight.extend(roots.iter().map(|r| self.relative_bytes(&r.path).into()));
-                (roots, again)
-            };
-            if !roots.is_empty() {
-                let scanned = scan::tree(roots, self.dev, known, &Progress::default());
-                if let Some(live) = lock(&self.live).as_mut() {
-                    let links = scanned.records.iter().flat_map(|r| hardlinks(&r.listing)).collect();
-                    live.add(scanned);
-                    self.credit(live);
-                    again.extend(self.first_homes(live, links));
-                }
-            }
-            again.retain(|id| done.insert(*id));
-            todo = again;
-        }
-        if let Some(live) = lock(&self.live).as_mut() {
-            live.in_flight.clear();
-            if history_done && !live.replayed {
-                live.replayed = true;
-                let index = &live.index;
-                lock(&self.ledger).check(|path, tree| match index.lookup(path.as_bytes(), |_| None) {
-                    Lookup::Found(id) if tree => index.fresh_below(id),
-                    Lookup::Found(id) => index.own[id as usize].fresh,
-                    Lookup::Above(_) => 0,
-                });
-            }
-            live.index.event_id = live.index.event_id.max(event_id);
-        }
+        (dirs, event_id, more)
     }
 
     /// Brings one folder, everything below it and the way down to it up to
@@ -455,7 +525,7 @@ impl Engine {
     fn refresh(&self, live: &mut Live, scope: &[u8]) {
         let whole = scope.is_empty();
         let t = Instant::now();
-        self.poll_big_files(live, Some(scope));
+        self.check_big_targets(self.collect_big_targets(live, Some(scope)));
         trace("  poll", t);
         let mut dirs = FxHashMap::default();
         {
@@ -468,7 +538,9 @@ impl Engine {
                 }
             }
         }
-        dirs.extend(live.in_flight.iter().filter(|p| touches(scope, p)).map(|p| (p.clone(), false)));
+        for path in live.take_in_flight(scope) {
+            dirs.entry(path).or_insert(false);
+        }
         if !whole {
             dirs.extend(live.recheck.keys().filter(|p| touches(scope, p)).map(|p| (p.clone(), false)));
         }
@@ -499,19 +571,53 @@ impl Engine {
     /// FSEvents stays silent while a file is open, so big ones (disk images,
     /// databases, logs) are checked directly. For a question, only those in
     /// its folder that were written to in the last hour.
-    fn poll_big_files(&self, live: &Live, scope: Option<&[u8]>) {
+    fn collect_big_targets(&self, live: &Live, scope: Option<&[u8]>) -> Vec<(Vec<u8>, Vec<(Vec<u8>, u64)>)> {
         let active_since = if scope.is_some() { sys::now() - 3600 } else { i64::MIN };
-        for (dir, files) in &live.index.big {
-            if files.iter().all(|f| f.mtime <= active_since) {
+        let scope_id = match scope {
+            Some(s) if !s.is_empty() => match live.index.lookup(s, |_| None) {
+                Lookup::Found(id) => Some(Some(id)),
+                Lookup::Above(_) => Some(None),
+            },
+            _ => None,
+        };
+        let parent = &live.index.parent;
+        let is_descendant = |mut node: NodeId, ancestor: NodeId| -> bool {
+            while node > ancestor && node != NONE {
+                node = parent[node as usize];
+            }
+            node == ancestor
+        };
+        let mut out = Vec::new();
+        for (&dir, files) in &live.index.big {
+            if !files.iter().any(|f| f.mtime > active_since) {
                 continue;
             }
-            let rel = live.index.path(*dir);
-            if scope.is_some_and(|s| !touches(s, &rel)) {
+            if let Some(Some(top)) = scope_id
+                && !is_descendant(dir, top)
+                && !is_descendant(top, dir)
+            {
+                continue;
+            }
+            let rel = live.index.path(dir);
+            if scope_id == Some(None) && scope.is_some_and(|s| !touches(s, &rel)) {
                 continue;
             }
             let abs = self.absolute(&rel);
-            let changed = |f: &crate::index::Big| sys::lstat(&scan::join(&abs, &f.name)).map_or(true, |s| s.alloc != f.alloc);
-            if files.iter().any(changed) {
+            let checks: Vec<(Vec<u8>, u64)> = files
+                .iter()
+                .filter(|f| f.mtime > active_since)
+                .map(|f| (scan::join(&abs, &f.name), f.alloc))
+                .collect();
+            if !checks.is_empty() {
+                out.push((rel, checks));
+            }
+        }
+        out
+    }
+
+    fn check_big_targets(&self, targets: Vec<(Vec<u8>, Vec<(Vec<u8>, u64)>)>) {
+        for (rel, checks) in targets {
+            if checks.iter().any(|(path, alloc)| sys::lstat(path).map_or(true, |s| s.alloc != *alloc)) {
                 self.inbox.mark(&rel);
             }
         }
@@ -535,7 +641,7 @@ impl Engine {
                 }
                 continue;
             }
-            let crowded = live.index.own[id as usize].files as usize + live.index.children(id).take(CROWDED).count() > CROWDED;
+            let crowded = live.index.own_files[id as usize] as usize + live.index.children(id).take(CROWDED).count() > CROWDED;
             if crowded {
                 let recent = live.crowded_read_at.get(&id).is_some_and(|at| at.elapsed() < CROWDED_EVERY);
                 if recent && pace_crowded && !todo.contains(&id) {
@@ -577,13 +683,13 @@ impl Engine {
             }
             if listing.hot {
                 live.recheck_later(id);
-            } else {
+            } else if !live.recheck.is_empty() {
                 live.recheck.remove(&live.index.path(id)[..]);
             }
             let links = hardlinks(&listing);
-            let print = live.index.shared_print[id as usize];
+            let print = live.index.shared_print(id);
             let new_dirs = live.index.update(id, listing, now);
-            if live.index.shared_print[id as usize] != print {
+            if live.index.shared_print(id) != print {
                 again.extend(self.first_homes(live, links).into_iter().filter(|home| *home != id));
             }
             for dir in new_dirs {
@@ -723,7 +829,15 @@ impl Engine {
         if made.is_err() || !self.inbox.wait_for_marker(number, MARKER_TIMEOUT) {
             eprintln!("marker {number} was not seen; the answer may miss very recent changes");
         }
-        let _ = std::fs::remove_file(dir.join("m")).and_then(|()| std::fs::remove_dir(&dir));
+        lock(&self.stale_markers).push(number);
+    }
+
+    fn clean_markers(&self) {
+        let stale = std::mem::take(&mut *lock(&self.stale_markers));
+        for number in stale {
+            let dir = self.paths.markers().join(number.to_string());
+            let _ = std::fs::remove_file(dir.join("m")).and_then(|()| std::fs::remove_dir(&dir));
+        }
     }
 
     /// Prepares the marker directory. Markers left by a crash are ours alone.
@@ -977,7 +1091,7 @@ impl<'a> View<'a> {
         List {
             total: self.row(id),
             rows: nodes.into_iter().map(|n| self.row(n)).collect(),
-            loose: self.index.own[id as usize].alloc,
+            loose: self.index.own_alloc[id as usize],
             catching_up: false,
         }
     }
@@ -990,8 +1104,9 @@ impl<'a> View<'a> {
             let i = n as usize;
             let up = self.index.parent[i];
             inside[i] = !self.index.is_dead(n) && (n == top || (up != NONE && inside[up as usize]));
-            if inside[i] && self.index.own[i].alloc > 0 {
-                found.push((self.index.own[i].alloc, n));
+            let alloc = if inside[i] { self.index.own_of(n).alloc } else { 0 };
+            if alloc > 0 {
+                found.push((alloc, n));
             }
         }
         found.sort_unstable_by_key(|(bytes, _)| std::cmp::Reverse(*bytes));
@@ -1078,6 +1193,20 @@ fn touches(scope: &[u8], dir: &[u8]) -> bool {
 }
 
 impl Live {
+    fn take_in_flight(&mut self, scope: &[u8]) -> Vec<Box<[u8]>> {
+        let mut taken = Vec::new();
+        let mut kept = Vec::new();
+        for path in std::mem::take(&mut self.in_flight) {
+            if touches(scope, &path) {
+                taken.push(path);
+            } else {
+                kept.push(path);
+            }
+        }
+        self.in_flight = kept;
+        taken
+    }
+
     fn add(&mut self, scanned: scan::Scanned) {
         let first = self.index.len();
         let hot: FxHashSet<u64> = scanned.records.iter().filter(|r| r.listing.hot).map(|r| r.ino).collect();

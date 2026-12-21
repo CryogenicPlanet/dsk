@@ -111,7 +111,10 @@ impl Inbox {
     }
 
     pub fn mark(&self, dir: &[u8]) {
-        self.lock().dirs.entry(dir.into()).or_insert(false);
+        let mut g = self.lock();
+        if !g.dirs.contains_key(dir) {
+            g.dirs.insert(dir.into(), false);
+        }
     }
 }
 
@@ -148,12 +151,19 @@ extern "C" fn on_events(_: CFRef, info: *mut c_void, n: usize, paths: *const *co
         let path = unsafe { CStr::from_ptr(*path) }.to_bytes();
         let path = path.strip_prefix(b"/").unwrap_or(path);
         let path = path.strip_suffix(b"/").unwrap_or(path);
+        if !g.markers.is_empty() && path == &g.markers[..] {
+            continue;
+        }
         if let Some(n) = g.marker(path) {
             g.marker_seen = g.marker_seen.max(n);
             continue;
         }
         let deep = flags & EVENT_MUST_SCAN_SUBDIRS != 0;
-        *g.dirs.entry(path.into()).or_insert(false) |= deep;
+        if let Some(slot) = g.dirs.get_mut(path) {
+            *slot |= deep;
+        } else {
+            g.dirs.insert(path.into(), deep);
+        }
     }
     drop(g);
     inbox.arrived.notify_all();

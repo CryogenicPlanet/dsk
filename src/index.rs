@@ -34,6 +34,18 @@ pub struct Own {
     pub _pad: u32,
 }
 
+/// Extra per-directory fields kept only for directories that hold shared files
+/// or diverged-clone overlap (~19% of all directories).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+pub struct SharedOwn {
+    pub exclusive: u64,
+    pub fresh: u64,
+    pub overlap: u64,
+    /// Order-free fingerprint of the directory's shared files.
+    pub print: u64,
+}
+
 /// One name of a file whose blocks are shared through clones or hardlinks.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
@@ -46,6 +58,18 @@ pub struct Shared {
     pub refcnt: u32,
 }
 
+/// One group of pure clones (every member has `nlink == 1`).
+/// Member directory ids live in `Index::clone_dirs[start..start + len]`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+pub struct CloneGroup {
+    pub clone: u64,
+    pub sectors: u32,
+    pub refcnt: u32,
+    pub start: u32,
+    pub len: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Big {
     pub name: Box<[u8]>,
@@ -54,13 +78,6 @@ pub struct Big {
     pub mtime: i64,
     pub shared: bool,
     pub dataless: bool,
-}
-
-#[repr(C)]
-#[derive(Debug, Default, Clone, Copy, Pod, Zeroable)]
-pub struct Name {
-    pub offset: u32,
-    pub len: u32,
 }
 
 pub const DEAD: u8 = 1;
@@ -72,34 +89,54 @@ pub struct Index {
     pub first_child: Vec<NodeId>,
     pub next_sibling: Vec<NodeId>,
     pub ino: Vec<u64>,
-    pub name: Vec<Name>,
-    pub own: Vec<Own>,
+    /// Cumulative end offset in `names` for each directory (start is previous end, or 0 for ROOT).
+    pub name_end: Vec<u32>,
+    pub own_logical: Vec<u64>,
+    pub own_alloc: Vec<u64>,
+    pub own_files: Vec<u32>,
     pub flags: Vec<u8>,
     pub names: Vec<u8>,
+    /// Sparse per-directory totals and shared fingerprint for dirs with shared/overlap files.
+    pub shared_own: FxHashMap<NodeId, SharedOwn>,
     pub big: FxHashMap<NodeId, Box<[Big]>>,
-    /// Sorted by (clone, ino) once `settle_shared` has run.
-    pub shared: Vec<Shared>,
+    /// Pure-clone groups (`nlink == 1`), sorted by `clone`.
+    pub clone_groups: Vec<CloneGroup>,
+    /// Member directory ids for `clone_groups` (may contain small dead slack between compactions).
+    pub clone_dirs: Vec<NodeId>,
+    /// Live entries in `clone_dirs`, used to compact slack if it grows.
+    pub clone_dirs_live: usize,
+    /// Groups where at least one member has `nlink > 1`, sorted by `(clone, ino)`.
+    pub linked: Vec<Shared>,
     /// Directories whose shared files were re-read since the last settle.
     pub shared_changes: FxHashMap<NodeId, Vec<Shared>>,
     /// Shared so that folders can be read without holding the index lock.
     pub measured: Arc<MeasuredFiles>,
-    /// Order-free fingerprint of each directory's shared files, so re-reading
-    /// a directory whose shared files did not change costs nothing.
-    pub shared_print: Vec<u64>,
     pub history: History,
     pub dead: usize,
     /// FSEvents position this index is known to be current with.
     pub event_id: u64,
     pub scanned_at: i64,
-    /// Cached totals. Patched in place, or `None` when sharing changed.
+    /// Cached totals. Patched in place, or marked dirty when sharing changed.
     pub accounts: Option<Accounts>,
+    pub accounts_dirty: bool,
+}
+
+fn clone_fingerprint(clone: u64, sectors: u32, refcnt: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    (clone, sectors, refcnt).hash(&mut h);
+    h.finish()
 }
 
 fn fingerprint(s: &Shared) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = rustc_hash::FxHasher::default();
-    (s.clone, s.ino, s.sectors, s.nlink, s.refcnt).hash(&mut h);
-    h.finish()
+    if s.nlink > 1 {
+        use std::hash::{Hash, Hasher};
+        let mut h = rustc_hash::FxHasher::default();
+        (s.clone, s.ino, s.sectors, s.nlink, s.refcnt).hash(&mut h);
+        h.finish()
+    } else {
+        clone_fingerprint(s.clone, s.sectors, s.refcnt)
+    }
 }
 
 /// Smaller folders that move count as new until their old name is re-read.
@@ -122,12 +159,161 @@ pub struct NewDir {
 }
 
 impl Index {
-    /// Builds an index from a full scan of one root.
-    pub fn from_scan(scanned: Scanned, event_id: u64, now: i64) -> Self {
+    /// Builds an index from a full scan of one root, avoiding intermediate
+    /// `shared_changes` copies to keep peak memory low.
+    pub fn from_scan(Scanned { mut records, .. }: Scanned, event_id: u64, now: i64) -> Self {
+        let n = records.len();
         let mut index = Index { event_id, scanned_at: now, ..Index::default() };
-        index.insert(scanned);
-        // Everything found by the first scan was already there: not growth.
+        index.parent = vec![NONE; n];
+        index.first_child = vec![NONE; n];
+        index.next_sibling = vec![NONE; n];
+        index.ino = vec![0; n];
+        index.own_logical = vec![0; n];
+        index.own_alloc = vec![0; n];
+        index.own_files = vec![0; n];
+        index.flags = vec![0; n];
+
+        let mut by_id = vec![0u32; n];
+        let mut name_bytes = 0usize;
+        let mut shared_count = 0usize;
+        for (pos, r) in records.iter().enumerate() {
+            debug_assert!((r.id as usize) < n);
+            by_id[r.id as usize] = pos as u32;
+            name_bytes += r.name.len();
+            shared_count += r.listing.shared.len();
+        }
+        index.names = Vec::with_capacity(name_bytes);
+        index.name_end = Vec::with_capacity(n);
+        for &pos in &by_id {
+            index.names.extend_from_slice(&records[pos as usize].name);
+            index.name_end.push(index.names.len() as u32);
+        }
+        drop(by_id);
+
+        let mut raw_shared = Vec::with_capacity(shared_count);
+        for r in records.drain(..) {
+            let id = r.id;
+            let i = id as usize;
+            index.parent[i] = r.parent;
+            index.ino[i] = r.ino;
+            if r.parent != NONE {
+                index.next_sibling[i] = index.first_child[r.parent as usize];
+                index.first_child[r.parent as usize] = id;
+            }
+            let listing = r.listing;
+            index.own_logical[i] = listing.own.logical;
+            index.own_alloc[i] = listing.own.alloc;
+            index.own_files[i] = listing.own.files;
+            if !listing.measured.is_empty() {
+                Arc::make_mut(&mut index.measured).extend(listing.measured.iter().map(|m| (m.ino, *m)));
+            }
+            index.flags[i] = if listing.error.is_some() { UNREADABLE } else { 0 };
+            if !listing.big.is_empty() {
+                index.big.insert(id, listing.big.into());
+            }
+            let print = listing.shared.iter().map(fingerprint).fold(0, u64::wrapping_add);
+            if print != 0
+                || listing.own.overlap != 0
+                || listing.own.exclusive != listing.own.alloc
+                || listing.own.fresh != listing.own.alloc
+            {
+                index.shared_own.insert(
+                    id,
+                    SharedOwn {
+                        exclusive: listing.own.exclusive,
+                        fresh: listing.own.fresh,
+                        overlap: listing.own.overlap,
+                        print,
+                    },
+                );
+            }
+            for s in listing.shared {
+                raw_shared.push(Shared { dir: id, ..s });
+            }
+        }
+        drop(records);
+
+        if !raw_shared.is_empty() {
+            raw_shared.sort_unstable_by_key(|s| (s.clone, s.ino));
+            index.populate_shared_from_sorted(&raw_shared);
+        }
         index
+    }
+
+    pub(crate) fn populate_shared_from_sorted(&mut self, raw: &[Shared]) {
+        self.clone_groups.clear();
+        self.clone_dirs.clear();
+        self.clone_dirs_live = 0;
+        self.linked.clear();
+        if raw.is_empty() {
+            return;
+        }
+        for group in raw.chunk_by(|a, b| a.clone == b.clone) {
+            if group.iter().any(|s| s.nlink > 1) {
+                self.linked.extend_from_slice(group);
+            } else {
+                let sectors = group.iter().map(|s| s.sectors).min().unwrap_or(0);
+                let refcnt = group[0].refcnt;
+                let start = self.clone_dirs.len() as u32;
+                self.clone_dirs.extend(group.iter().map(|s| s.dir));
+                let len = group.len() as u32;
+                self.clone_groups.push(CloneGroup { clone: group[0].clone, sectors, refcnt, start, len });
+            }
+        }
+        self.clone_dirs_live = self.clone_dirs.len();
+    }
+
+    /// Recomputes per-directory shared fingerprints from settled groups (used when migrating v2 indexes).
+    pub(crate) fn restore_prints(&mut self) {
+        for s in self.shared_own.values_mut() {
+            s.print = 0;
+        }
+        for g in &self.clone_groups {
+            let fp = clone_fingerprint(g.clone, g.sectors, g.refcnt);
+            let start = g.start as usize;
+            let end = start + g.len as usize;
+            for &dir in &self.clone_dirs[start..end] {
+                let alloc = self.own_alloc[dir as usize];
+                let entry = self.shared_own.entry(dir).or_insert(SharedOwn {
+                    exclusive: alloc,
+                    fresh: alloc,
+                    overlap: 0,
+                    print: 0,
+                });
+                entry.print = entry.print.wrapping_add(fp);
+            }
+        }
+        for s in &self.linked {
+            let fp = fingerprint(s);
+            let alloc = self.own_alloc[s.dir as usize];
+            let entry = self.shared_own.entry(s.dir).or_insert(SharedOwn {
+                exclusive: alloc,
+                fresh: alloc,
+                overlap: 0,
+                print: 0,
+            });
+            entry.print = entry.print.wrapping_add(fp);
+        }
+    }
+
+    pub fn shrink_shared(&mut self) {
+        self.clone_groups.shrink_to_fit();
+        self.clone_dirs.shrink_to_fit();
+        self.linked.shrink_to_fit();
+        self.shared_own.shrink_to_fit();
+    }
+
+    fn compact_clone_dirs(&mut self) {
+        let mut new_dirs = Vec::with_capacity(self.clone_dirs_live);
+        for g in &mut self.clone_groups {
+            let start = g.start as usize;
+            let end = start + g.len as usize;
+            let new_start = new_dirs.len() as u32;
+            new_dirs.extend_from_slice(&self.clone_dirs[start..end]);
+            g.start = new_start;
+        }
+        self.clone_dirs = new_dirs;
+        self.clone_dirs_live = self.clone_dirs.len();
     }
 
     #[cfg(test)]
@@ -144,8 +330,24 @@ impl Index {
     }
 
     pub fn name(&self, id: NodeId) -> &[u8] {
-        let n = self.name[id as usize];
-        &self.names[n.offset as usize..][..n.len as usize]
+        let i = id as usize;
+        let start = if i == 0 { 0 } else { self.name_end[i - 1] } as usize;
+        let end = self.name_end[i] as usize;
+        &self.names[start..end]
+    }
+
+    pub fn own_of(&self, id: NodeId) -> Own {
+        let i = id as usize;
+        let alloc = self.own_alloc[i];
+        let (exclusive, fresh, overlap) = match self.shared_own.get(&id) {
+            Some(s) => (s.exclusive, s.fresh, s.overlap),
+            None => (alloc, alloc, 0),
+        };
+        Own { logical: self.own_logical[i], alloc, exclusive, fresh, overlap, files: self.own_files[i], _pad: 0 }
+    }
+
+    pub fn shared_print(&self, id: NodeId) -> u64 {
+        self.shared_own.get(&id).map_or(0, |s| s.print)
     }
 
     pub fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
@@ -189,33 +391,50 @@ impl Index {
     /// Adds scanned directories, giving them the next free ids.
     pub fn insert(&mut self, Scanned { mut records, roots }: Scanned) {
         let base = self.len();
+        let count = records.len();
         for r in &mut records {
             if r.id as usize >= roots {
                 r.parent += base as NodeId;
             }
             r.id += base as NodeId;
         }
-        let len = base + records.len();
+        let len = base + count;
         self.parent.resize(len, NONE);
         self.first_child.resize(len, NONE);
         self.next_sibling.resize(len, NONE);
         self.ino.resize(len, 0);
-        self.name.resize(len, Name::default());
-        self.own.resize(len, Own::default());
+        self.own_logical.resize(len, 0);
+        self.own_alloc.resize(len, 0);
+        self.own_files.resize(len, 0);
         self.flags.resize(len, 0);
-        self.shared_print.resize(len, 0);
-        if len - base > PATCH_MAX {
-            self.accounts = None;
+
+        let mut by_id = vec![0u32; count];
+        let mut name_bytes = 0usize;
+        for (pos, r) in records.iter().enumerate() {
+            by_id[r.id as usize - base] = pos as u32;
+            name_bytes += r.name.len();
+        }
+        self.names.reserve(name_bytes);
+        self.name_end.reserve(count);
+        for &pos in &by_id {
+            self.names.extend_from_slice(&records[pos as usize].name);
+            self.name_end.push(self.names.len() as u32);
+        }
+        drop(by_id);
+
+        if count > PATCH_MAX {
+            self.accounts_dirty = true;
         }
         if let Some(a) = &mut self.accounts {
-            a.resize(len);
+            a.invalidate_topology();
+            if !self.accounts_dirty {
+                a.resize(len);
+            }
         }
         for r in records {
             let i = r.id as usize;
             self.parent[i] = r.parent;
             self.ino[i] = r.ino;
-            self.name[i] = Name { offset: self.names.len() as u32, len: r.name.len() as u32 };
-            self.names.extend_from_slice(&r.name);
             if r.parent != NONE {
                 self.next_sibling[i] = self.first_child[r.parent as usize];
                 self.first_child[r.parent as usize] = r.id;
@@ -223,14 +442,20 @@ impl Index {
             self.store(r.id, r.listing);
         }
         // Only now does every record have its parent in place.
-        if let Some(a) = &mut self.accounts {
-            (base..len).for_each(|i| a.patch(&self.parent, i as NodeId, &Own::default(), &self.own[i]));
+        if !self.accounts_dirty && let Some(mut a) = self.accounts.take() {
+            for i in base..len {
+                let own = self.own_of(i as NodeId);
+                a.patch(&self.parent, i as NodeId, &Own::default(), &own);
+            }
+            self.accounts = Some(a);
         }
     }
 
     fn store(&mut self, id: NodeId, listing: Listing) {
         let i = id as usize;
-        self.own[i] = listing.own;
+        self.own_logical[i] = listing.own.logical;
+        self.own_alloc[i] = listing.own.alloc;
+        self.own_files[i] = listing.own.files;
         if !listing.measured.is_empty() {
             Arc::make_mut(&mut self.measured).extend(listing.measured.iter().map(|m| (m.ino, *m)));
         }
@@ -241,20 +466,28 @@ impl Index {
             self.big.insert(id, listing.big.into());
         }
         let print = listing.shared.iter().map(fingerprint).fold(0, u64::wrapping_add);
-        if print != self.shared_print[i] {
-            self.shared_print[i] = print;
+        let prev_print = self.shared_print(id);
+        if print != 0
+            || listing.own.overlap != 0
+            || listing.own.exclusive != listing.own.alloc
+            || listing.own.fresh != listing.own.alloc
+        {
+            self.shared_own.insert(
+                id,
+                SharedOwn {
+                    exclusive: listing.own.exclusive,
+                    fresh: listing.own.fresh,
+                    overlap: listing.own.overlap,
+                    print,
+                },
+            );
+        } else {
+            self.shared_own.remove(&id);
+        }
+        if print != prev_print {
             // An empty list still matters: it retires what was there before.
             self.shared_changes.insert(id, listing.shared.into_iter().map(|s| Shared { dir: id, ..s }).collect());
-            self.accounts = None;
-        }
-    }
-
-    /// Restores fingerprints after loading, when `shared` is settled.
-    pub fn restore_prints(&mut self) {
-        self.shared_print = vec![0; self.len()];
-        for s in &self.shared {
-            let print = &mut self.shared_print[s.dir as usize];
-            *print = print.wrapping_add(fingerprint(s));
+            self.accounts_dirty = true;
         }
     }
 
@@ -262,30 +495,33 @@ impl Index {
     /// subdirectories that are new and still need scanning.
     pub fn update(&mut self, id: NodeId, mut listing: Listing, now: i64) -> Vec<NewDir> {
         let children = std::mem::take(&mut listing.children);
-        let known: FxHashMap<Box<[u8]>, NodeId> = self.children(id).map(|c| (self.name(c).into(), c)).collect();
-        let mut kept = FxHashSet::default();
+        let mut known: FxHashMap<&[u8], NodeId> = FxHashMap::default();
+        for c in self.children(id) {
+            known.insert(self.name(c), c);
+        }
         let mut new = Vec::new();
         for child in children {
-            match known.get(&child.name) {
+            match known.get(child.name.as_ref()).copied() {
                 // A different inode under the same name is a different directory.
-                Some(c) if self.ino[*c as usize] == child.ino => {
-                    kept.insert(*c);
+                Some(c) if self.ino[c as usize] == child.ino => {
+                    known.remove(child.name.as_ref());
                 }
                 _ => new.push(NewDir { parent: id, name: child.name, ino: child.ino, empty: child.empty }),
             }
         }
-        for gone in known.into_values().filter(|c| !kept.contains(c)) {
-            self.remove(gone, now);
+        let gone: Vec<NodeId> = known.into_values().collect();
+        for g in gone {
+            self.remove(g, now);
         }
-        let i = id as usize;
-        let grew = listing.own.fresh as i64 - self.own[i].fresh as i64;
+        let before = self.own_of(id);
+        let grew = listing.own.fresh as i64 - before.fresh as i64;
         if grew != 0 {
             self.history.record(&self.path(id), grew, None, now);
         }
-        let before = self.own[i];
+        let after = listing.own;
         self.store(id, listing);
-        if let Some(a) = &mut self.accounts {
-            a.patch(&self.parent, id, &before, &self.own[i]);
+        if !self.accounts_dirty && let Some(a) = &mut self.accounts {
+            a.patch(&self.parent, id, &before, &after);
         }
         new
     }
@@ -346,7 +582,7 @@ impl Index {
         let mut sum = 0;
         while let Some(n) = stack.pop() {
             stack.extend(self.children(n));
-            sum += self.own[n as usize].fresh;
+            sum += self.own_of(n).fresh;
         }
         sum
     }
@@ -361,22 +597,33 @@ impl Index {
             self.next_sibling[*s as usize] = siblings.get(i + 1).copied().unwrap_or(NONE);
         }
         if let Some(a) = &mut self.accounts {
-            a.detach(&self.parent, id);
+            a.invalidate_topology();
+            if !self.accounts_dirty {
+                a.detach(&self.parent, id);
+            }
         }
         let mut stack = vec![id];
         let mut fresh = 0;
         while let Some(n) = stack.pop() {
             stack.extend(self.children(n));
-            if let Some(a) = &mut self.accounts {
-                a.overlap -= self.own[n as usize].overlap;
+            let i = n as usize;
+            let removed_shared = self.shared_own.remove(&n);
+            if let Some(s) = removed_shared {
+                if !self.accounts_dirty && let Some(a) = &mut self.accounts {
+                    a.overlap -= s.overlap;
+                }
+                if s.print != 0 {
+                    self.shared_changes.insert(n, Vec::new());
+                    self.accounts_dirty = true;
+                }
+                fresh += s.fresh;
+            } else {
+                fresh += self.own_alloc[i];
             }
-            if std::mem::take(&mut self.shared_print[n as usize]) != 0 {
-                self.shared_changes.insert(n, Vec::new());
-                self.accounts = None;
-            }
-            self.flags[n as usize] = DEAD;
-            fresh += self.own[n as usize].fresh;
-            self.own[n as usize] = Own::default();
+            self.flags[i] = DEAD;
+            self.own_logical[i] = 0;
+            self.own_alloc[i] = 0;
+            self.own_files[i] = 0;
             self.big.remove(&n);
             self.dead += 1;
         }
@@ -385,46 +632,237 @@ impl Index {
         }
     }
 
-    /// Folds pending changes into `shared`, keeping it sorted.
+    /// Folds pending changes into `clone_groups`/`clone_dirs` and `linked`, keeping both sorted.
     pub fn settle_shared(&mut self) {
         if self.shared_changes.is_empty() {
             return;
         }
         let changes = std::mem::take(&mut self.shared_changes);
-        let mut replaced = vec![false; self.len()];
-        for id in changes.keys() {
-            replaced[*id as usize] = true;
+        enum Replaced {
+            One(NodeId),
+            Few([NodeId; 8], usize),
+            Bits(Vec<u64>),
         }
-        let first_time = self.shared.is_empty();
-        let mut gone: Vec<(u64, u64)> = Vec::new();
-        self.shared.retain(|s| {
-            let stale = replaced[s.dir as usize];
-            if stale {
-                gone.push((s.clone, s.ino));
+        let replaced = if changes.len() == 1 {
+            Replaced::One(*changes.keys().next().unwrap())
+        } else if changes.len() <= 8 {
+            let mut arr = [0; 8];
+            for (i, &id) in changes.keys().enumerate() {
+                arr[i] = id;
             }
-            !stale
-        });
-        let fresh: Vec<Shared> = changes.into_values().flatten().collect();
-        self.shared.extend_from_slice(&fresh);
-        // Stable sort is close to linear here: one long sorted run plus a tail.
-        self.shared.sort_by_key(|s| (s.clone, s.ino));
-        if !first_time {
-            self.recount(&fresh, gone);
+            Replaced::Few(arr, changes.len())
+        } else {
+            let mut bits = vec![0u64; self.len().div_ceil(64)];
+            for &id in changes.keys() {
+                bits[id as usize / 64] |= 1u64 << (id as usize % 64);
+            }
+            Replaced::Bits(bits)
+        };
+        let is_replaced = |id: NodeId| match &replaced {
+            Replaced::One(only) => id == *only,
+            Replaced::Few(arr, len) => arr[..*len].contains(&id),
+            Replaced::Bits(bits) => (bits[id as usize / 64] >> (id as usize % 64)) & 1 != 0,
+        };
+        let first_time = self.clone_groups.is_empty() && self.linked.is_empty();
+        let mut fresh: Vec<Shared> = changes.into_values().flatten().collect();
+        fresh.sort_unstable_by_key(|s| (s.clone, s.ino));
+
+        if first_time {
+            self.populate_shared_from_sorted(&fresh);
+            return;
+        }
+
+        // Partition incoming `fresh` groups between pure clones and linked groups.
+        let mut fresh_has_link = FxHashSet::default();
+        let mut fresh_clones: Vec<Shared> = Vec::new();
+        let mut fresh_linked: Vec<Shared> = Vec::new();
+        for group in fresh.chunk_by(|a, b| a.clone == b.clone) {
+            let key = group[0].clone;
+            let has_link = group.iter().any(|s| s.nlink > 1);
+            if has_link {
+                fresh_has_link.insert(key);
+                fresh_linked.extend_from_slice(group);
+            } else if self.linked.binary_search_by_key(&key, |s| s.clone).is_ok() {
+                fresh_linked.extend_from_slice(group);
+            } else {
+                fresh_clones.extend_from_slice(group);
+            }
+        }
+
+        // In-place update of existing `clone_groups` + `clone_dirs`, avoiding
+        // multi-megabyte reallocations on small incremental changes.
+        let mut moved_to_linked: Vec<Shared> = Vec::new();
+        let mut moved_gone: Vec<(u64, u64)> = Vec::new();
+        let mut synth_ino = u64::MAX;
+
+        // Build map of incoming pure-clone groups (typically very small: 0..few hundred).
+        let mut fresh_clone_ranges: FxHashMap<u64, (usize, usize)> = FxHashMap::default();
+        {
+            let mut pos = 0;
+            while pos < fresh_clones.len() {
+                let key = fresh_clones[pos].clone;
+                let mut end = pos + 1;
+                while end < fresh_clones.len() && fresh_clones[end].clone == key {
+                    end += 1;
+                }
+                fresh_clone_ranges.insert(key, (pos, end));
+                pos = end;
+            }
+        }
+
+        let mut any_dropped = false;
+        for g in &mut self.clone_groups {
+            let start = g.start as usize;
+            let old_len = g.len as usize;
+
+            if fresh_has_link.contains(&g.clone) {
+                for &d in &self.clone_dirs[start..start + old_len] {
+                    let ino = synth_ino;
+                    synth_ino = synth_ino.wrapping_sub(1);
+                    if is_replaced(d) {
+                        moved_gone.push((g.clone, ino));
+                    } else {
+                        moved_to_linked.push(Shared {
+                            clone: g.clone,
+                            ino,
+                            dir: d,
+                            sectors: g.sectors,
+                            nlink: 1,
+                            refcnt: g.refcnt,
+                        });
+                    }
+                }
+                self.clone_dirs_live -= old_len;
+                g.len = 0;
+                any_dropped = true;
+                continue;
+            }
+
+            let matched_range = fresh_clone_ranges.remove(&g.clone);
+            let dirs = &mut self.clone_dirs[start..start + old_len];
+            let mut kept = 0usize;
+            for i in 0..old_len {
+                if !is_replaced(dirs[i]) {
+                    dirs[kept] = dirs[i];
+                    kept += 1;
+                }
+            }
+            let removed = (old_len - kept) as u32;
+            if removed == 0 && matched_range.is_none() {
+                continue;
+            }
+
+            let matched = matched_range.map_or(&[][..], |(s, e)| &fresh_clones[s..e]);
+            let new_len = kept + matched.len();
+            self.clone_dirs_live = self.clone_dirs_live - old_len + new_len;
+            if new_len == 0 {
+                g.len = 0;
+                any_dropped = true;
+                continue;
+            }
+
+            let mut sectors = if kept > 0 { g.sectors } else { u32::MAX };
+            for s in matched {
+                sectors = sectors.min(s.sectors);
+            }
+            g.sectors = sectors;
+            g.refcnt = matched.first().map(|s| s.refcnt).unwrap_or_else(|| g.refcnt.saturating_sub(removed).max(1));
+
+            if new_len <= old_len {
+                for (dst, s) in self.clone_dirs[start + kept..start + new_len].iter_mut().zip(matched) {
+                    *dst = s.dir;
+                }
+                g.len = new_len as u32;
+            } else {
+                let new_start = self.clone_dirs.len() as u32;
+                if self.clone_dirs.capacity() - self.clone_dirs.len() < new_len {
+                    self.clone_dirs.reserve_exact(new_len.max(4096));
+                }
+                self.clone_dirs.extend_from_within(start..start + kept);
+                self.clone_dirs.extend(matched.iter().map(|s| s.dir));
+                g.start = new_start;
+                g.len = new_len as u32;
+            }
+        }
+
+        if any_dropped {
+            self.clone_groups.retain(|g| g.len > 0);
+        }
+
+        if !fresh_clone_ranges.is_empty() {
+            let mut added: Vec<CloneGroup> = Vec::with_capacity(fresh_clone_ranges.len());
+            let extra_dirs: usize = fresh_clone_ranges.values().map(|(s, e)| e - s).sum();
+            if self.clone_dirs.capacity() - self.clone_dirs.len() < extra_dirs {
+                self.clone_dirs.reserve_exact(extra_dirs.max(4096));
+            }
+            for (_, (s, e)) in fresh_clone_ranges {
+                let slice = &fresh_clones[s..e];
+                let sectors = slice.iter().map(|x| x.sectors).min().unwrap_or(0);
+                let start = self.clone_dirs.len() as u32;
+                self.clone_dirs.extend(slice.iter().map(|x| x.dir));
+                let len = slice.len() as u32;
+                self.clone_dirs_live += slice.len();
+                added.push(CloneGroup { clone: slice[0].clone, sectors, refcnt: slice[0].refcnt, start, len });
+            }
+            added.sort_unstable_by_key(|g| g.clone);
+            // In-place merge from the back: zero doubling of `clone_groups`, zero sort scratch.
+            let old_len = self.clone_groups.len();
+            let add_len = added.len();
+            if self.clone_groups.capacity() - old_len < add_len {
+                self.clone_groups.reserve_exact(add_len.max(1024));
+            }
+            self.clone_groups.resize(old_len + add_len, added[0]);
+            let mut i = old_len;
+            let mut j = add_len;
+            let mut w = old_len + add_len;
+            while j > 0 {
+                w -= 1;
+                if i > 0 && self.clone_groups[i - 1].clone > added[j - 1].clone {
+                    i -= 1;
+                    self.clone_groups[w] = self.clone_groups[i];
+                } else {
+                    j -= 1;
+                    self.clone_groups[w] = added[j];
+                }
+            }
+        }
+
+        if self.clone_dirs.len() > 65_536 && self.clone_dirs_live * 5 < self.clone_dirs.len() * 4 {
+            self.compact_clone_dirs();
+        }
+
+        // Update `linked` (only groups with hardlinks: ~5.9% of shared files).
+        if !self.linked.is_empty() || !fresh_linked.is_empty() || !moved_to_linked.is_empty() {
+            let mut gone = moved_gone;
+            self.linked.retain(|s| {
+                let stale = is_replaced(s.dir);
+                if stale {
+                    gone.push((s.clone, s.ino));
+                }
+                !stale
+            });
+            self.linked.extend_from_slice(&moved_to_linked);
+            self.linked.extend_from_slice(&fresh_linked);
+            self.linked.sort_by_key(|s| (s.clone, s.ino));
+            self.recount_linked(&fresh_linked, gone);
         }
     }
 
     /// Deleting or adding a clone or hardlink changes the counts of its twins
     /// elsewhere, but macOS reports no change there. So carry a fresh count
     /// over to the whole group, or subtract what was seen to disappear.
-    fn recount(&mut self, fresh: &[Shared], mut gone: Vec<(u64, u64)>) {
+    fn recount_linked(&mut self, fresh: &[Shared], mut gone: Vec<(u64, u64)>) {
+        if fresh.is_empty() && gone.is_empty() {
+            return;
+        }
         gone.sort_unstable();
         let refcnts: FxHashMap<u64, u32> = fresh.iter().map(|s| (s.clone, s.refcnt)).collect();
         let nlinks: FxHashMap<u64, u32> = fresh.iter().map(|s| (s.ino, s.nlink)).collect();
         let groups: FxHashSet<u64> = refcnts.keys().copied().chain(gone.iter().map(|g| g.0)).collect();
         for clone in groups {
-            let from = self.shared.partition_point(|s| s.clone < clone);
-            let to = from + self.shared[from..].partition_point(|s| s.clone == clone);
-            let group = &mut self.shared[from..to];
+            let from = self.linked.partition_point(|s| s.clone < clone);
+            let to = from + self.linked[from..].partition_point(|s| s.clone == clone);
+            let group = &mut self.linked[from..to];
             let Some(before) = group.first().map(|s| s.refcnt) else { continue };
             let lost = &gone[gone.partition_point(|g| g.0 < clone)..gone.partition_point(|g| g.0 <= clone)];
             let refcnt = refcnts.get(&clone).copied().unwrap_or_else(|| {
@@ -444,13 +882,16 @@ impl Index {
 
     /// Up-to-date totals for every directory.
     pub fn accounts(&mut self) -> &Accounts {
-        if self.accounts.is_none() {
+        if self.accounts.is_none() || self.accounts_dirty {
             let t = std::time::Instant::now();
             self.settle_shared();
             crate::daemon::trace("    settle", t);
+            let mut accounts = self.accounts.take().unwrap_or_default();
+            accounts.recompute(self);
+            self.accounts_dirty = false;
+            return self.accounts.insert(accounts);
         }
-        let fresh = self.accounts.take().unwrap_or_else(|| Accounts::compute(self));
-        self.accounts.insert(fresh)
+        self.accounts.as_ref().unwrap()
     }
 
     /// Reclaims dead slots. Ids change, so callers must drop any they hold.
@@ -466,28 +907,33 @@ impl Index {
         }
         let map = |id: NodeId| if id == NONE { NONE } else { remap[id as usize] };
         let mut names = Vec::with_capacity(self.names.len());
-        let name = live
-            .iter()
-            .map(|i| {
-                let bytes = self.name(*i);
-                let n = Name { offset: names.len() as u32, len: bytes.len() as u32 };
-                names.extend_from_slice(bytes);
-                n
-            })
-            .collect();
+        let mut name_end = Vec::with_capacity(live.len());
+        for &i in &live {
+            names.extend_from_slice(self.name(i));
+            name_end.push(names.len() as u32);
+        }
         let pick = |v: &[NodeId]| live.iter().map(|i| map(v[*i as usize])).collect::<Vec<_>>();
         let (parent, first_child, next_sibling) = (pick(&self.parent), pick(&self.first_child), pick(&self.next_sibling));
         self.ino = live.iter().map(|i| self.ino[*i as usize]).collect();
-        self.own = live.iter().map(|i| self.own[*i as usize]).collect();
+        self.own_logical = live.iter().map(|i| self.own_logical[*i as usize]).collect();
+        self.own_alloc = live.iter().map(|i| self.own_alloc[*i as usize]).collect();
+        self.own_files = live.iter().map(|i| self.own_files[*i as usize]).collect();
         self.flags = live.iter().map(|i| self.flags[*i as usize]).collect();
-        self.shared_print = live.iter().map(|i| self.shared_print[*i as usize]).collect();
+        self.shared_own = std::mem::take(&mut self.shared_own).into_iter().map(|(k, v)| (map(k), v)).collect();
         self.big = std::mem::take(&mut self.big).into_iter().map(|(k, v)| (map(k), v)).collect();
-        for s in &mut self.shared {
+        self.compact_clone_dirs();
+        for d in &mut self.clone_dirs {
+            *d = map(*d);
+        }
+        for s in &mut self.linked {
             s.dir = map(s.dir);
         }
         (self.parent, self.first_child, self.next_sibling) = (parent, first_child, next_sibling);
-        (self.name, self.names) = (name, names);
+        (self.name_end, self.names) = (name_end, names);
         self.dead = 0;
-        self.accounts = None;
+        if let Some(a) = &mut self.accounts {
+            a.invalidate_topology();
+        }
+        self.accounts_dirty = true;
     }
 }

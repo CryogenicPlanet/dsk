@@ -344,6 +344,35 @@ fn growth_in_a_folder_that_was_deleted_again_cancels_out() {
     assert_eq!(sums, [(b"keep/tmp".to_vec(), 0)].into());
 }
 
+#[test]
+fn pure_clone_that_gains_a_hardlink_stays_exact() {
+    let d = Dir::new("clone-to-link");
+    d.file("a/x", 4);
+    d.clone("a/x", "b/x");
+    d.clone("a/x", "c/x");
+    let mut i = d.scan();
+    assert_eq!(sizes(&mut i, ""), (12, 4, 4));
+    assert_eq!(sizes(&mut i, "a"), (4, 4, 0));
+
+    // Hardlink one of the clones after initial scan (promotes group from pure clones to linked).
+    d.link("b/x", "d/x");
+    d.refresh(&mut i, "");
+    d.refresh(&mut i, "b");
+    assert_eq!(everything(&mut i), everything(&mut d.scan()));
+
+    // Delete the hardlink and one clone; remaining clone in `a` must match fresh scan.
+    fs::remove_dir_all(d.0.join("d")).unwrap();
+    fs::remove_dir_all(d.0.join("c")).unwrap();
+    d.refresh(&mut i, "");
+    d.refresh(&mut i, "b");
+    assert_eq!(everything(&mut i), everything(&mut d.scan()));
+
+    fs::remove_dir_all(d.0.join("b")).unwrap();
+    d.refresh(&mut i, "");
+    assert_eq!(sizes(&mut i, "a"), (4, 4, 4));
+    assert_eq!(everything(&mut i), everything(&mut d.scan()));
+}
+
 mod sessions {
     use crate::alerts::{Alerts, Level, parse_level, parse_size};
     use crate::hook::{Agent, Event, answer, parse};
@@ -917,7 +946,7 @@ mod blame {
         std::fs::create_dir(dir.join("out")).unwrap();
         ok(Command::new("tar").args(["xf", "t.tar", "-C", "out"]));
         let mut seen = Vec::new();
-        sys::arrivals(dir.join("out").to_str().unwrap().as_bytes(), |at, bytes| seen.push((at, bytes))).unwrap();
+        sys::arrivals(dir.join("out").to_str().unwrap().as_bytes(), &mut sys::buffer(), |at, bytes| seen.push((at, bytes))).unwrap();
         assert_eq!(seen.len(), 1);
         assert!(seen[0].0 >= before - 1 && seen[0].1 == 8192, "{seen:?}");
         std::fs::remove_dir_all(dir).unwrap();
