@@ -1,0 +1,69 @@
+//! Where space appeared and disappeared, in time buckets.
+
+use rustc_hash::FxHashMap;
+
+const MINUTE: i64 = 60;
+const HOUR: i64 = 60 * MINUTE;
+const DAY: i64 = 24 * HOUR;
+
+#[derive(Default)]
+pub struct History {
+    /// (bucket start, directory path) -> net bytes.
+    pub changes: FxHashMap<(i64, Box<[u8]>), i64>,
+    /// Free bytes in the container over time, oldest first.
+    pub free: Vec<(i64, u64)>,
+}
+
+/// Coarser buckets with age: 5 minutes for 2 days, hourly for 30, then daily.
+fn bucket(at: i64, now: i64) -> i64 {
+    let width = match now - at {
+        age if age <= 2 * DAY => 5 * MINUTE,
+        age if age <= 30 * DAY => HOUR,
+        _ => DAY,
+    };
+    at - at.rem_euclid(width)
+}
+
+impl History {
+    pub fn record(&mut self, path: &[u8], bytes: i64, now: i64) {
+        *self.changes.entry((bucket(now, now), path.into())).or_default() += bytes;
+    }
+
+    pub fn sample_free(&mut self, free: u64, now: i64) {
+        if self.free.last().is_none_or(|(at, _)| now - at >= MINUTE) {
+            self.free.push((now, free));
+        }
+    }
+
+    /// Free space at the sample closest to `at`, if any.
+    pub fn free_at(&self, at: i64) -> Option<(i64, u64)> {
+        self.free.iter().copied().min_by_key(|(t, _)| (t - at).abs())
+    }
+
+    /// Net change per directory since a moment.
+    pub fn since(&self, start: i64) -> FxHashMap<&[u8], i64> {
+        self.changes.iter().filter(|((at, _), _)| at + 5 * MINUTE > start).fold(
+            FxHashMap::default(),
+            |mut sums, ((_, path), bytes)| {
+                *sums.entry(&path[..]).or_default() += bytes;
+                sums
+            },
+        )
+    }
+
+    pub fn prune(&mut self, now: i64) {
+        let old = now - 180 * DAY;
+        let changes = std::mem::take(&mut self.changes);
+        for ((at, path), bytes) in changes.into_iter().filter(|((at, _), _)| *at > old) {
+            *self.changes.entry((bucket(at, now), path)).or_default() += bytes;
+        }
+        self.changes.retain(|_, bytes| *bytes != 0);
+        let mut last = i64::MIN;
+        self.free.retain(|(at, _)| {
+            let slot = if now - at <= 2 * DAY { *at } else { bucket(*at, now) };
+            let keep = *at > old && slot != last;
+            last = slot;
+            keep
+        });
+    }
+}

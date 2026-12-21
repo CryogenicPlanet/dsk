@@ -1,0 +1,179 @@
+mod account;
+mod client;
+mod daemon;
+mod error;
+mod events;
+mod history;
+mod index;
+mod proto;
+mod render;
+mod scan;
+mod spread;
+mod store;
+mod sys;
+#[cfg(test)]
+mod tests;
+
+use clap::{Parser, Subcommand};
+use error::Result;
+use proto::{Request, Response};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+/// Fast, honest disk usage for APFS. Run it bare for an overview.
+#[derive(Parser)]
+#[command(version, about, args_conflicts_with_subcommands = false, subcommand_precedence_over_arg = true)]
+struct Cli {
+    /// Print JSON instead of a table
+    #[arg(long, global = true)]
+    json: bool,
+    /// Read folders directly from disk, without the background index
+    #[arg(long, global = true)]
+    no_index: bool,
+    /// Show nested folders, 3 levels deep or as many as given: --tree, --tree 5
+    #[arg(long, global = true, value_name = "DEPTH", num_args = 0..=1, default_missing_value = "3", require_equals = true)]
+    tree: Option<usize>,
+    /// Folder to look into; leave out for an overview of the whole disk
+    path: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Sizes of the folders inside a folder
+    Ls {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// The folders that best explain where space is, at any depth
+    Top {
+        #[arg(default_value = "/")]
+        path: PathBuf,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// What grew and shrank recently
+    Grow {
+        #[arg(default_value = "/")]
+        path: PathBuf,
+        /// How far back: 10m, 3h, 2d, 1w
+        #[arg(short, long, default_value = "24h", value_parser = parse_age)]
+        since: i64,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Largest single files (32 MB and up)
+    Files {
+        #[arg(default_value = "/")]
+        path: PathBuf,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Where every byte of the disk is, including what no file scan can see
+    Why,
+    /// Health of the background index
+    Status,
+    /// Throw the index away and scan again
+    Rescan,
+    /// Stop the background process (the next command restarts it)
+    Stop,
+    /// Run the background process in the foreground
+    Daemon,
+}
+
+fn parse_age(s: &str) -> std::result::Result<i64, String> {
+    let split = s.len() - s.chars().next_back().map_or(0, char::len_utf8);
+    let (number, unit) = s.split_at(split);
+    let scale = match unit {
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        "w" => 604_800,
+        _ => return Err("use a number and a unit, like 10m, 3h, 2d or 1w".into()),
+    };
+    number.parse::<i64>().ok().filter(|n| *n > 0).and_then(|n| n.checked_mul(scale)).ok_or_else(|| "not a positive number".into())
+}
+
+/// Identifies the running binary so an upgraded CLI replaces an old daemon.
+/// Read once: the file may be replaced while the daemon runs.
+pub fn build_time() -> i64 {
+    static BUILD: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *BUILD.get_or_init(|| {
+        std::env::current_exe()
+            .and_then(std::fs::metadata)
+            .map(|m| std::os::unix::fs::MetadataExt::mtime(&m))
+            .unwrap_or(0)
+    })
+}
+
+/// Joins `--tree 5` into `--tree=5` only when a number follows, so that
+/// `--tree ~/code` means the default depth and a folder.
+fn attach_depth(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    args.fold(Vec::new(), |mut out, arg| {
+        let is_depth = arg.to_str().is_some_and(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()));
+        match out.last_mut() {
+            Some(last) if is_depth && last == "--tree" => {
+                last.push("=");
+                last.push(arg);
+            }
+            _ => out.push(arg),
+        }
+        out
+    })
+}
+
+fn main() -> std::process::ExitCode {
+    build_time();
+    match run(Cli::parse_from(attach_depth(std::env::args_os()))) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("dsk: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    let direct = cli.no_index;
+    let ask = |r: Request| if direct { daemon::answer_unindexed(&r) } else { client::ask(&r) };
+    let look = |path: &Path, limit: usize, spread: bool| {
+        let path = client::resolve(path)?;
+        ask(match cli.tree {
+            Some(depth) => Request::Tree { path, depth, limit },
+            None => Request::List { path, limit, spread },
+        })
+    };
+    let response = match (cli.command, &cli.path) {
+        (Some(Command::Daemon), _) => return daemon::run(),
+        (Some(Command::Stop), _) => return client::stop(),
+        (Some(Command::Why), _) => return render::why(cli.json),
+        (None, None) if cli.tree.is_none() => return render::overview(cli.json),
+        (None, None) => look(Path::new("/"), 20, false),
+        (None, Some(path)) => look(path, 20, false),
+        (Some(Command::Ls { path, limit }), _) => look(&path, limit, false),
+        (Some(Command::Top { path, limit }), _) => look(&path, limit, true),
+        (Some(Command::Grow { path, since, limit }), _) => {
+            ask(Request::Grow { path: client::resolve(&path)?, seconds: since, limit })
+        }
+        (Some(Command::Files { path, limit }), _) => ask(Request::Files { path: client::resolve(&path)?, limit }),
+        (Some(Command::Status), _) => ask(Request::Status),
+        (Some(Command::Rescan), _) => ask(Request::Rescan),
+    }?;
+    if cli.json {
+        println!("{}", serde_json::to_string(&response)?);
+        return Ok(());
+    }
+    match response {
+        Response::List(l) => render::list(&l),
+        Response::Tree(t) => render::tree(&t),
+        Response::Grow(g) => render::grow(&g),
+        Response::Files(f) => render::files(&f),
+        Response::Status(s) => render::status(&s),
+        Response::Ok => println!("ok"),
+        Response::Busy { .. } | Response::Error { .. } => {}
+    }
+    Ok(())
+}
