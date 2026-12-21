@@ -234,6 +234,161 @@ fn save_and_load_round_trip() {
 }
 
 #[test]
+fn v2_index_migrates_to_v3_with_exact_totals() {
+    use bytemuck::{Pod, Zeroable};
+    use std::io::{Seek, SeekFrom};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct V2Name {
+        offset: u32,
+        len: u32,
+    }
+
+    fn write_v2(index: &Index, journal: [u8; 16], path: &Path, corrupt_dir: Option<NodeId>) {
+        let f = fs::File::create(path).unwrap();
+        let mut out = lz4_flex::frame::FrameEncoder::new(std::io::BufWriter::new(f));
+        let num = |o: &mut lz4_flex::frame::FrameEncoder<std::io::BufWriter<fs::File>>, v: u64| {
+            o.write_all(&v.to_le_bytes()).unwrap();
+        };
+        let pods = |o: &mut lz4_flex::frame::FrameEncoder<std::io::BufWriter<fs::File>>, bytes: &[u8], len: usize| {
+            o.write_all(&(len as u64).to_le_bytes()).unwrap();
+            o.write_all(bytes).unwrap();
+        };
+        out.write_all(b"dskidx02").unwrap();
+        out.write_all(&journal).unwrap();
+        num(&mut out, index.event_id);
+        num(&mut out, index.scanned_at as u64);
+        num(&mut out, index.dead as u64);
+        pods(&mut out, bytemuck::cast_slice(&index.parent), index.parent.len());
+        pods(&mut out, bytemuck::cast_slice(&index.first_child), index.first_child.len());
+        pods(&mut out, bytemuck::cast_slice(&index.next_sibling), index.next_sibling.len());
+        pods(&mut out, bytemuck::cast_slice(&index.ino), index.ino.len());
+        let old_names: Vec<V2Name> = (0..index.len())
+            .map(|i| {
+                let start = if i == 0 { 0 } else { index.name_end[i - 1] };
+                V2Name { offset: start, len: index.name_end[i] - start }
+            })
+            .collect();
+        pods(&mut out, bytemuck::cast_slice(&old_names), old_names.len());
+        let old_own: Vec<crate::index::Own> = (0..index.len() as NodeId).map(|i| index.own_of(i)).collect();
+        pods(&mut out, bytemuck::cast_slice(&old_own), old_own.len());
+        pods(&mut out, bytemuck::cast_slice(&index.flags), index.flags.len());
+        pods(&mut out, bytemuck::cast_slice(&index.names), index.names.len());
+        // Reconstruct sorted v2 `shared` from v3 `clone_groups` + `linked`.
+        let mut shared: Vec<crate::index::Shared> = index.linked.clone();
+        let mut synth = 1u64 << 60;
+        for g in &index.clone_groups {
+            for &dir in &index.clone_dirs[g.start as usize..g.start as usize + g.len as usize] {
+                synth += 1;
+                shared.push(crate::index::Shared {
+                    clone: g.clone,
+                    ino: synth,
+                    dir,
+                    sectors: g.sectors,
+                    nlink: 1,
+                    refcnt: g.refcnt,
+                });
+            }
+        }
+        if let Some(bad_dir) = corrupt_dir {
+            shared.push(crate::index::Shared { clone: 1, ino: 2, dir: bad_dir, sectors: 8, nlink: 1, refcnt: 2 });
+        }
+        shared.sort_unstable_by_key(|s| (s.clone, s.ino));
+        pods(&mut out, bytemuck::cast_slice(&shared), shared.len());
+        let measured: Vec<scan::Measured> = index.measured.values().copied().collect();
+        pods(&mut out, bytemuck::cast_slice(&measured), measured.len());
+        num(&mut out, index.big.len() as u64);
+        for (dir, files) in &index.big {
+            num(&mut out, u64::from(*dir));
+            num(&mut out, files.len() as u64);
+            for b in files {
+                pods(&mut out, &b.name, b.name.len());
+                let vals = [b.logical, b.alloc, b.mtime as u64, u64::from(b.shared), u64::from(b.dataless)];
+                pods(&mut out, bytemuck::cast_slice(&vals), vals.len());
+            }
+        }
+        num(&mut out, index.history.changes.len() as u64);
+        for ((at, p), bytes) in &index.history.changes {
+            pods(&mut out, p, p.len());
+            let vals = [*at, *bytes];
+            pods(&mut out, bytemuck::cast_slice(&vals), vals.len());
+        }
+        let free: Vec<u64> = index.history.free.iter().flat_map(|(at, f)| [*at as u64, *f]).collect();
+        pods(&mut out, bytemuck::cast_slice(&free), free.len());
+        num(&mut out, 0x646e_655f_6b73_645f);
+        let mut w = out.finish().unwrap();
+        w.flush().unwrap();
+    }
+
+    let d = Dir::new("v2-migrate");
+    d.file("pure/a/x", 4);
+    d.clone("pure/a/x", "pure/b/x");
+    d.clone("pure/a/x", "other/x");
+    d.file("links/a/y", 2);
+    d.link("links/a/y", "links/b/y");
+    d.file("both/in/z", 3);
+    d.clone("both/in/z", "both/in/c");
+    d.link("both/in/c", "both/out/l");
+    d.file("edited/a/e", 6);
+    d.clone("edited/a/e", "edited/b/e");
+    let mut f = fs::OpenOptions::new().write(true).open(d.0.join("edited/b/e")).unwrap();
+    f.seek(SeekFrom::Start(0)).unwrap();
+    f.write_all(&vec![2; 2 * MB as usize]).unwrap();
+    f.sync_all().unwrap();
+    fs::File::create(d.0.join("big.img")).unwrap().set_len(64 * MB).unwrap();
+    d.file("dead_soon/f", 1);
+
+    let mut orig = d.scan();
+    // Create a dead directory slot before writing v2.
+    fs::remove_dir_all(d.0.join("dead_soon")).unwrap();
+    d.refresh(&mut orig, "");
+    assert!(orig.dead > 0);
+    orig.settle_shared();
+    orig.history.record(b"pure/a", 123, None, 5000);
+    orig.history.sample_free(777, 5000);
+    let expected = everything(&mut orig);
+    let expected_overlap = orig.accounts().overlap;
+
+    let out_dir = Dir::new("v2-migrate-out");
+    let v2_path = out_dir.0.join("index-v2.lz4");
+    write_v2(&orig, [42; 16], &v2_path, None);
+
+    // Load v2 -> verify exact totals, overlap, big, history, dead.
+    let (mut migrated, journal) = store::load(&v2_path).unwrap().unwrap();
+    assert_eq!((journal, migrated.event_id, migrated.dead), ([42; 16], orig.event_id, orig.dead));
+    assert_eq!(everything(&mut migrated), expected);
+    assert_eq!(migrated.accounts().overlap, expected_overlap);
+    assert_eq!(migrated.big.len(), orig.big.len());
+    assert_eq!(migrated.history.changes, orig.history.changes);
+    assert_eq!(migrated.history.free, orig.history.free);
+
+    // Save migrated index as v3, reload, and verify exact parity again.
+    let v3_path = out_dir.0.join("index-v3.lz4");
+    store::save(&mut migrated, journal, &v3_path).unwrap();
+    let (mut reloaded, j3) = store::load(&v3_path).unwrap().unwrap();
+    assert_eq!(j3, journal);
+    assert_eq!(everything(&mut reloaded), expected);
+    assert_eq!(reloaded.accounts().overlap, expected_overlap);
+
+    // Incremental edits + compact on the migrated index must match a fresh scan.
+    fs::remove_file(d.0.join("other/x")).unwrap();
+    d.link("pure/a/x", "links/a/cloned_link");
+    d.refresh(&mut reloaded, "other");
+    d.refresh(&mut reloaded, "links/a");
+    d.refresh(&mut reloaded, "pure/a");
+    assert_eq!(everything(&mut reloaded), everything(&mut d.scan()));
+    reloaded.compact();
+    assert_eq!(reloaded.dead, 0);
+    assert_eq!(everything(&mut reloaded), everything(&mut d.scan()));
+
+    // Corrupt v2 file with out-of-bounds Shared::dir must return Err, not panic.
+    let bad_path = out_dir.0.join("index-v2-bad.lz4");
+    write_v2(&orig, [42; 16], &bad_path, Some(orig.len() as NodeId + 10));
+    assert!(store::load(&bad_path).is_err());
+}
+
+#[test]
 fn old_history_gets_coarser_but_keeps_its_total() {
     let mut h = History::default();
     let now = 100 * 86_400;
