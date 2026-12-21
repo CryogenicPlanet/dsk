@@ -103,6 +103,11 @@ struct Live {
     recheck: FxHashMap<Box<[u8]>, (Instant, Duration)>,
     /// Folders to read again because macOS dropped events about them.
     unread: Unread,
+    /// Those of them that were already unread when a command began. What is
+    /// found there is not credited to anyone, as it can be from before.
+    doubtful: Unread,
+    /// Whether events from before the last command may still be on their way.
+    drops_doubtful: bool,
     /// When the background thread may go on with those.
     reread_at: Instant,
     crowded_read_at: FxHashMap<NodeId, Instant>,
@@ -173,6 +178,12 @@ impl Unread {
             self.bits[id as usize / 64] &= !(1 << (id % 64));
             self.count -= 1;
         }
+    }
+
+    fn add_all(&mut self, others: &Unread) {
+        self.bits.resize(self.bits.len().max(others.bits.len()), 0);
+        self.bits.iter_mut().zip(&others.bits).for_each(|(a, b)| *a |= b);
+        self.count = self.bits.iter().map(|w| w.count_ones() as usize).sum();
     }
 
     /// Takes about `n` out, continuing where the last call stopped.
@@ -380,6 +391,8 @@ impl Engine {
             index,
             recheck: FxHashMap::default(),
             unread: Unread::default(),
+            doubtful: Unread::default(),
+            drops_doubtful: false,
             reread_at: now,
             crowded_read_at: FxHashMap::default(),
             big_files_polled: now,
@@ -474,6 +487,7 @@ impl Engine {
         live.index.history.prune(sys::now());
         if live.index.dead > live.index.len() / 10 && live.unread.count == 0 {
             live.index.compact();
+            live.doubtful = Unread::default();
             live.crowded_read_at.clear();
         }
         if let Err(e) = store::save(&mut live.index, journal, &self.paths.index()) {
@@ -566,19 +580,24 @@ impl Engine {
         // Every folder is re-read at most twice, so this always ends.
         let mut done = BTreeSet::new();
         while !todo.is_empty() {
-            let (targets, measured) = {
+            let (batch, old, targets, measured) = {
                 let mut guard = lock(&self.live);
                 let Some(live) = guard.as_mut() else { return };
+                // A question has read these since, and they may be unread again.
+                todo.retain(|id| !live.overtaken.contains(id));
+                let (batch, doubtful) = live.next_batch(&mut todo);
                 // Now and not once they are read: more events may be dropped meanwhile.
-                todo.iter().for_each(|id| live.unread.remove(*id));
-                (self.targets(live, &todo), Arc::clone(&live.index.measured))
+                batch.iter().for_each(|id| live.unread.remove(*id));
+                let targets = self.targets(live, &batch);
+                (batch, old || doubtful, targets, Arc::clone(&live.index.measured))
             };
             let known = scan::Known { files: &measured, refresh };
             let listings = scan::list_many(&targets, self.dev, known);
             let (roots, mut again) = {
                 let mut guard = lock(&self.live);
                 let Some(live) = guard.as_mut() else { return };
-                let current = todo.into_iter().zip(targets).zip(listings).filter(|((id, _), _)| !live.overtaken.contains(id)).collect();
+                let current: Vec<_> = batch.into_iter().zip(targets).zip(listings).filter(|((id, _), _)| !live.overtaken.contains(id)).collect();
+                live.settled(current.iter().map(|((id, _), _)| *id));
                 let (roots, again) = self.apply(live, current);
                 self.credit(live, old);
                 live.in_flight.extend(roots.iter().map(|r| self.relative_bytes(&r.path).into()));
@@ -594,7 +613,7 @@ impl Engine {
                 }
             }
             again.retain(|id| done.insert(*id));
-            todo = again;
+            todo.extend(again);
         }
         if let Some(live) = lock(&self.live).as_mut() {
             live.in_flight.clear();
@@ -609,6 +628,8 @@ impl Engine {
         }
         if history_done && !live.replayed {
             live.replayed = true;
+            // From before the daemon started, or it may be.
+            live.doubtful.add_all(&live.unread);
             let (index, unread) = (&live.index, |path: &str| live.unread_in(path.as_bytes(), 0).is_none_or(|ids| !ids.is_empty()));
             lock(&self.ledger).check(|path, tree| match index.lookup(path.as_bytes(), |_| None) {
                 _ if unread(path) => u64::MAX,
@@ -657,7 +678,8 @@ impl Engine {
                         dirs.extend(live.rechecks_in(scope));
                     }
                     let mut todo = self.start_reading(live, dirs, false);
-                    let unread = live.unread_in(scope, most_unread).unwrap_or_default();
+                    let mut unread = live.unread_in(scope, most_unread).unwrap_or_default();
+                    unread.truncate(SCOPE_CHUNK);
                     live.in_flight.extend(unread.iter().map(|id| Box::from(live.index.path(*id))));
                     todo.extend(unread);
                     todo
@@ -699,23 +721,25 @@ impl Engine {
         // Every folder is re-read at most twice, so this always ends.
         let mut done = BTreeSet::new();
         while !todo.is_empty() {
-            todo.iter().for_each(|id| live.unread.remove(*id));
-            live.overtaken.extend(&todo);
-            let targets = self.targets(live, &todo);
+            let (batch, doubtful) = live.next_batch(&mut todo);
+            batch.iter().for_each(|id| live.unread.remove(*id));
+            live.settled(batch.iter().copied());
+            live.overtaken.extend(&batch);
+            let targets = self.targets(live, &batch);
             let measured = Arc::clone(&live.index.measured);
             let known = scan::Known { files: &measured, refresh: false };
             let listings = scan::list_many(&targets, self.dev, known);
-            let (roots, mut again) = self.apply(live, todo.into_iter().zip(targets).zip(listings).collect());
+            let (roots, mut again) = self.apply(live, batch.into_iter().zip(targets).zip(listings).collect());
             if !roots.is_empty() {
                 let scanned = scan::tree(roots, self.dev, known, &Progress::default());
                 let links = scanned.records.iter().flat_map(|r| hardlinks(&r.listing)).collect();
                 live.add(scanned);
                 again.extend(self.first_homes(live, links));
             }
+            self.credit(live, doubtful);
             again.retain(|id| done.insert(*id));
-            todo = again;
+            todo.extend(again);
         }
-        self.credit(live, false);
         trace(&format!("  refresh {n} dirs"), t);
         complete
     }
@@ -884,7 +908,11 @@ impl Engine {
             }
             Request::Begin { who, action, targets, background } => {
                 // Whatever changed before the command is not its doing.
-                self.read_changes(&ledger::scopes_of(&who, &targets), BEGIN_WAITS);
+                let received = self.read_changes(&ledger::scopes_of(&who, &targets), BEGIN_WAITS);
+                let mut guard = lock(&self.live);
+                if let Some(live) = guard.as_mut() {
+                    self.doubt_unread(live, received);
+                }
                 lock(&self.ledger).begin(&who, &action, targets, background, sys::now());
                 return Ok(Response::Ok);
             }
@@ -920,7 +948,8 @@ impl Engine {
         let complete = self.refresh(live, scope);
         let catching_up = !complete || !all_received || !self.inbox.lock().history_done;
         Ok(match request {
-            Request::Status => Response::Status(self.status(live, catching_up)),
+            // Until it has replayed what it missed, sessions get no credit either.
+            Request::Status => Response::Status(self.status(live, catching_up || !live.replayed)),
             Request::List { .. } | Request::Tree { .. } => {
                 let id = self.find(live, folder(&request).unwrap_or_default())?;
                 View::new(&mut live.index, "")
@@ -939,12 +968,24 @@ impl Engine {
     }
 
     /// Brings these folders up to date and credits what changed in them.
-    fn read_changes(&self, scopes: &[String], at_most: Duration) {
+    /// Returns whether every change had arrived, if it had to find out.
+    fn read_changes(&self, scopes: &[String], at_most: Duration) -> Option<bool> {
         if scopes.is_empty() {
-            return;
+            return None;
         }
-        self.receive_all_changes();
+        let received = self.receive_all_changes();
         scopes.iter().for_each(|scope| self.read_scope(scope.as_bytes(), at_most, WORTH_CREDITING));
+        Some(received)
+    }
+
+    /// A command begins: whatever is still unread may be from before it.
+    fn doubt_unread(&self, live: &mut Live, received: Option<bool>) {
+        let dropped = self.inbox.lock().dirs.extract_if(|_, deep| *deep).collect();
+        let still_late = received.map_or(live.drops_doubtful, |r| !r);
+        live.drops_doubtful = true;
+        live.sort_out(dropped).iter().for_each(|dir| self.inbox.mark(dir));
+        live.drops_doubtful = still_late;
+        live.doubtful.add_all(&live.unread);
     }
 
     /// A command ended: reads the folders it most likely changed, so the
@@ -1365,12 +1406,23 @@ impl Live {
     /// unread, and returns the others.
     fn sort_out(&mut self, dirs: Vec<(Box<[u8]>, bool)>) -> Vec<Box<[u8]>> {
         for (path, _) in dirs.iter().filter(|(_, deep)| *deep) {
-            let Lookup::Found(top) = self.index.lookup(path, |_| None) else { continue };
+            let top = match self.index.lookup(path, |_| None) {
+                Lookup::Found(id) => id,
+                Lookup::Above(id) => {
+                    if self.drops_doubtful {
+                        self.doubtful.add(id);
+                    }
+                    continue;
+                }
+            };
             let before = self.unread.count;
             let mut stack = vec![top];
             while let Some(id) = stack.pop() {
                 stack.extend(self.index.children(id));
                 self.unread.add(id);
+                if self.drops_doubtful {
+                    self.doubtful.add(id);
+                }
             }
             let added = self.unread.count - before;
             if added > FEW {
@@ -1379,6 +1431,23 @@ impl Live {
         }
         // The folder itself also in case it is new.
         dirs.into_iter().map(|(path, _)| path).collect()
+    }
+
+    /// Takes the folders to read next: the doubtful ones first and by
+    /// themselves, so that what is found there can be credited differently.
+    fn next_batch(&self, todo: &mut BTreeSet<NodeId>) -> (BTreeSet<NodeId>, bool) {
+        let (doubtful, others): (BTreeSet<_>, BTreeSet<_>) = std::mem::take(todo).into_iter().partition(|id| self.doubtful.contains(*id));
+        if doubtful.is_empty() {
+            return (others, false);
+        }
+        *todo = others;
+        (doubtful, true)
+    }
+
+    /// These were read, so what changes in them from now on is new, unless
+    /// more events were dropped meanwhile.
+    fn settled(&mut self, ids: impl Iterator<Item = NodeId>) {
+        ids.filter(|id| !self.unread.contains(*id)).collect::<Vec<_>>().into_iter().for_each(|id| self.doubtful.remove(id));
     }
 
     /// The unread folders in a scope and on the way down to it, unless there
@@ -1597,6 +1666,48 @@ mod dropped_events {
             f.1.tick();
         }
         assert_eq!((f.with(|live| live.unread.count), holds()), (0, 1 << 20));
+    }
+
+    #[test]
+    fn what_was_there_before_a_command_is_not_credited_to_it() {
+        let f = Fixture::new("doubt", WORTH_CREDITING + 10);
+        f.with(|live| live.replayed = true);
+        let who = ledger::Who {
+            session: "s".into(),
+            agent: "claude".into(),
+            cwd: "".into(),
+            parent: None,
+            project: Some("".into()),
+            scratch: None,
+        };
+        let holds = || lock(&f.1.ledger).get("s").map_or(0, ledger::Session::holds);
+        let begin = |received| {
+            f.with(|live| f.1.doubt_unread(live, Some(received)));
+            lock(&f.1.ledger).begin(&who, "1", vec![], false, sys::now());
+        };
+        // Too much is unread to read before the command, and one drop is not even sorted out.
+        f.write("a/b/before");
+        f.write("many/5/before");
+        f.write("many/6/before");
+        f.write("many/7/new/before");
+        f.drop_events("");
+        begin(true);
+        f.1.inbox.mark(b"a/b");
+        f.1.read_scope(b"a", END_WAITS, WORTH_CREDITING);
+        f.1.read_scope(b"many/5", END_WAITS, WORTH_CREDITING);
+        assert_eq!((f.ask("many/6"), f.ask("many/7"), holds()), ((true, 1), (true, 1), 0));
+        // Once read, what comes next counts, dropped or not.
+        f.write("a/b/made");
+        f.drop_events("a");
+        f.1.read_scope(b"a", END_WAITS, WORTH_CREDITING);
+        f.write("many/6/made");
+        f.1.inbox.mark(b"many/6");
+        assert_eq!((f.ask("many/6"), holds()), ((true, 2), 2 << 20));
+        // macOS was late, so a drop it reports now can be about before.
+        f.write("a/b/late");
+        begin(false);
+        f.drop_events("a");
+        assert_eq!((f.ask("a"), holds()), ((true, 3), 2 << 20));
     }
 
     #[test]
