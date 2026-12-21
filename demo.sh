@@ -67,6 +67,8 @@ for mode in $modes; do
       clear_cache=(--warmup "$warmup")
       if [ -n "${PURGE:-}" ]; then
         sudo -v
+        # Keeps sudo from asking again during a long race.
+        while kill -0 $$ 2>/dev/null && sudo -n -v 2>/dev/null; do sleep 30; done &
         clear_cache=(--prepare "sudo purge")
       fi
       race "${clear_cache[@]}" -n "dsk" "dsk --no-index ls ."
