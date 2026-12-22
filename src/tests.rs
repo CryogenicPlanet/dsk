@@ -957,10 +957,10 @@ mod sessions {
             "tool_input": {"command": "make", "working_directory": "/x"}});
         assert_eq!(read(Agent::Cursor, cursor).event, Event::Begin { action: "u".into(), command: "make".into(), dir: "/x".into(), background: false });
         // Without an id, a command's text pairs its end with its start.
-        let gemini = |event: &str| json!({"session_id": "s", "cwd": "/w", "hook_event_name": event, "tool_input": {"command": "make", "dir_path": "sub"}});
-        assert_eq!(read(Agent::Gemini, gemini("BeforeTool")).event, Event::Begin { action: "make".into(), command: "make".into(), dir: "/w/sub".into(), background: false });
-        assert_eq!(read(Agent::Gemini, gemini("AfterTool")).event, Event::End { action: "make".into() });
-        assert_eq!(read(Agent::Gemini, gemini("AfterAgent")).event, Event::Stop { background: false });
+        let droid = |event: &str| json!({"session_id": "s", "cwd": "/w", "hook_event_name": event, "tool_input": {"command": "make"}});
+        assert_eq!(read(Agent::Droid, droid("PreToolUse")).event, Event::Begin { action: "make".into(), command: "make".into(), dir: "/w".into(), background: false });
+        assert_eq!(read(Agent::Droid, droid("PostToolUse")).event, Event::End { action: "make".into() });
+        assert_eq!(read(Agent::Droid, droid("Stop")).event, Event::Stop { background: false });
         assert!(parse(Agent::Cursor, r#"{"hook_event_name": "workspaceOpen"}"#).is_err());
         assert_eq!(answer(Agent::Cursor, "postToolUse", Some("hi".into())).as_deref(), Some(r#"{"additional_context":"hi"}"#));
         assert_eq!(answer(Agent::Copilot, "PostToolUse", Some("hi".into())).as_deref(), Some(r#"{"additionalContext":"hi"}"#));
@@ -992,9 +992,23 @@ mod sessions {
     }
 
     #[test]
+    fn a_settings_folder_is_not_an_installed_agent() {
+        use crate::setup::is_here;
+        let home = std::env::temp_dir().join(format!("dsk-signs-{}", std::process::id()));
+        let signs = ["dsk-test-agent", "Dsk Test.app", "dsk.test"];
+        assert!(signs.iter().all(|s| !is_here(s, &home)));
+        for dir in [".local/bin", "Applications/Dsk Test.app", ".vscode/extensions/dsk.test-1.0.0"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        std::fs::write(home.join(".local/bin/dsk-test-agent"), "").unwrap();
+        assert!(signs.iter().all(|s| is_here(s, &home)));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn a_repeated_command_counts_again() {
         use crate::ledger::{Ledger, Who};
-        let who = Who { session: "s".into(), agent: "gemini".into(), cwd: "w".into(), parent: None, project: Some("w".into()), scratch: None };
+        let who = Who { session: "s".into(), agent: "droid".into(), cwd: "w".into(), parent: None, project: Some("w".into()), scratch: None };
         let mut ledger = Ledger::default();
         let runs = |l: &Ledger, now| l.get("s").unwrap().running(now);
         ledger.begin(&who, "make", vec![], false, 100);

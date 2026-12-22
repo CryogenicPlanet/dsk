@@ -20,7 +20,8 @@ pub enum Harness {
     /// Gets the skill only: its id, its name, the folder that shows it is
     /// installed, and where it reads skills. Folders are below the home folder,
     /// as listed in `src/agents/definitions.ts` of github.com/vercel-labs/skills.
-    Taught([&'static str; 4]),
+    /// Then what else shows it, as in `signs`.
+    Taught([&'static str; 4], &'static [&'static str]),
 }
 
 const HARNESSES: &[Harness] = &[
@@ -28,28 +29,27 @@ const HARNESSES: &[Harness] = &[
     Harness::Tracked(Agent::Codex),
     Harness::Tracked(Agent::OpenCode),
     Harness::Tracked(Agent::Cursor),
-    Harness::Tracked(Agent::Gemini),
     Harness::Tracked(Agent::Copilot),
     Harness::Tracked(Agent::Droid),
     Harness::Tracked(Agent::Antigravity),
     Harness::Tracked(Agent::Pi),
-    Harness::Taught(["amp", "Amp", ".config/amp", ".config/agents/skills"]),
-    Harness::Taught(["augment", "Augment", ".augment", ".augment/skills"]),
-    Harness::Taught(["cline", "Cline", ".cline", ".cline/skills"]),
-    Harness::Taught(["continue", "Continue", ".continue", ".continue/skills"]),
-    Harness::Taught(["crush", "Crush", ".config/crush", ".config/crush/skills"]),
-    Harness::Taught(["goose", "Goose", ".config/goose", ".config/goose/skills"]),
-    Harness::Taught(["grok", "Grok Build", ".grok", ".grok/skills"]),
-    Harness::Taught(["hermes", "Hermes Agent", ".hermes", ".hermes/skills"]),
-    Harness::Taught(["junie", "Junie", ".junie", ".junie/skills"]),
-    Harness::Taught(["kilo", "Kilo Code", ".kilo", ".kilo/skills"]),
-    Harness::Taught(["kiro", "Kiro", ".kiro", ".kiro/skills"]),
-    Harness::Taught(["openclaw", "OpenClaw", ".openclaw", ".openclaw/skills"]),
-    Harness::Taught(["openhands", "OpenHands", ".openhands", ".openhands/skills"]),
-    Harness::Taught(["qwen", "Qwen Code", ".qwen", ".qwen/skills"]),
-    Harness::Taught(["roo", "Roo Code", ".roo", ".roo/skills"]),
-    Harness::Taught(["trae", "Trae", ".trae", ".trae/skills"]),
-    Harness::Taught(["windsurf", "Windsurf", ".codeium/windsurf", ".codeium/windsurf/skills"]),
+    Harness::Taught(["amp", "Amp", ".config/amp", ".config/agents/skills"], &["amp"]),
+    Harness::Taught(["augment", "Augment", ".augment", ".augment/skills"], &["auggie", "augment.vscode-augment"]),
+    Harness::Taught(["cline", "Cline", ".cline", ".cline/skills"], &["cline", "saoudrizwan.claude-dev"]),
+    Harness::Taught(["continue", "Continue", ".continue", ".continue/skills"], &["cn", "continue.continue"]),
+    Harness::Taught(["crush", "Crush", ".config/crush", ".config/crush/skills"], &["crush"]),
+    Harness::Taught(["goose", "Goose", ".config/goose", ".config/goose/skills"], &["goose", "Goose.app"]),
+    Harness::Taught(["grok", "Grok Build", ".grok", ".grok/skills"], &["grok"]),
+    Harness::Taught(["hermes", "Hermes Agent", ".hermes", ".hermes/skills"], &["hermes"]),
+    Harness::Taught(["junie", "Junie", ".junie", ".junie/skills"], &["junie"]),
+    Harness::Taught(["kilo", "Kilo Code", ".kilo", ".kilo/skills"], &["kilo", "kilocode.kilo-code"]),
+    Harness::Taught(["kiro", "Kiro", ".kiro", ".kiro/skills"], &["kiro", "kiro-cli", "Kiro.app"]),
+    Harness::Taught(["openclaw", "OpenClaw", ".openclaw", ".openclaw/skills"], &["openclaw", "OpenClaw.app"]),
+    Harness::Taught(["openhands", "OpenHands", ".openhands", ".openhands/skills"], &["openhands"]),
+    Harness::Taught(["qwen", "Qwen Code", ".qwen", ".qwen/skills"], &["qwen"]),
+    Harness::Taught(["roo", "Roo Code", ".roo", ".roo/skills"], &["rooveterinaryinc.roo-cline"]),
+    Harness::Taught(["trae", "Trae", ".trae", ".trae/skills"], &["trae", "Trae.app"]),
+    Harness::Taught(["windsurf", "Windsurf", ".codeium/windsurf", ".codeium/windsurf/skills"], &["windsurf", "Windsurf.app"]),
 ];
 
 impl clap::ValueEnum for Harness {
@@ -65,14 +65,14 @@ impl Harness {
     pub fn id(self) -> &'static str {
         match self {
             Harness::Tracked(agent) => agent.id(),
-            Harness::Taught([id, ..]) => id,
+            Harness::Taught([id, ..], _) => id,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
             Harness::Tracked(agent) => agent.name(),
-            Harness::Taught([_, name, ..]) => name,
+            Harness::Taught([_, name, ..], _) => name,
         }
     }
 
@@ -81,12 +81,49 @@ impl Harness {
     fn places(self, home: &Path) -> Vec<(PathBuf, PathBuf)> {
         match self {
             Harness::Tracked(agent) => folders(agent, home).into_iter().map(|f| (f.clone(), f.join("skills").join(SKILL_FILE))).collect(),
-            Harness::Taught([_, _, folder, skills]) => {
+            Harness::Taught([_, _, folder, skills], _) => {
                 let place = (below(home, folder), below(home, skills).join(SKILL_FILE));
                 if place.0.is_dir() { vec![place] } else { Vec::new() }
             }
         }
     }
+}
+
+impl Harness {
+    /// Its programs, apps and editor extensions. Other tools leave settings for
+    /// agents that aren't installed, so a folder alone doesn't show that these
+    /// are. The rest come bundled in too many ways to look for.
+    fn signs(self) -> &'static [&'static str] {
+        match self {
+            Harness::Taught(_, signs) => signs,
+            Harness::Tracked(Agent::OpenCode) => &["opencode", "OpenCode.app"],
+            Harness::Tracked(Agent::Cursor) => &["cursor-agent", "Cursor.app"],
+            Harness::Tracked(Agent::Copilot) => &["copilot"],
+            Harness::Tracked(Agent::Droid) => &["droid", "Factory.app"],
+            Harness::Tracked(_) => &[],
+        }
+    }
+
+    fn is_installed(self, home: &Path) -> bool {
+        !self.places(home).is_empty() && (self.signs().is_empty() || self.signs().iter().any(|sign| is_here(sign, home)))
+    }
+}
+
+/// Looks for an app, for an editor extension such as `continue.continue`, or
+/// for a program, also where installers put one before a new terminal finds it.
+pub fn is_here(sign: &str, home: &Path) -> bool {
+    if sign.ends_with(".app") {
+        return [Path::new("/Applications"), &home.join("Applications")].iter().any(|d| d.join(sign).is_dir());
+    }
+    if sign.contains('.') {
+        let named = |e: std::fs::DirEntry| e.file_name().to_string_lossy().to_lowercase().starts_with(&format!("{sign}-"));
+        let editors = [".vscode", ".vscode-insiders", ".cursor", ".windsurf"].iter().map(|e| home.join(e).join("extensions"));
+        return editors.filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().any(named);
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let usual = [".local/bin", ".bun/bin", ".opencode/bin"].iter().map(|d| home.join(d));
+    let shared = ["/opt/homebrew/bin", "/usr/local/bin"].iter().map(PathBuf::from);
+    std::env::split_paths(&path).chain(usual).chain(shared).any(|d| d.join(sign).is_file())
 }
 
 /// A folder in the home folder, or wherever `~/.config` was moved to.
@@ -149,12 +186,6 @@ const ANTIGRAVITY: Events = &[
     ("PreInvocation", None, 10),
     ("Stop", None, 5),
 ];
-const GEMINI: Events = &[
-    ("SessionStart", None, 5),
-    ("BeforeTool", Some("run_shell_command"), 5),
-    ("AfterTool", Some("run_shell_command"), 10),
-    ("AfterAgent", None, 5),
-];
 /// Droid doesn't report failed commands. The end of the turn ends them.
 const DROID: Events = &[
     ("SessionStart", None, 5),
@@ -180,18 +211,15 @@ const COPILOT: Events = &[
 ];
 
 fn handler(exe: &str, agent: Agent, timeout: u32) -> Value {
-    // Gemini counts in milliseconds.
-    let timeout = if agent == Agent::Gemini { timeout * 1000 } else { timeout };
     json!({"type": "command", "command": command(exe, agent), "timeout": timeout})
 }
 
-/// Edits the shape Claude Code, Codex, Gemini and Droid share. Everything else in it stays as
+/// Edits the shape Claude Code, Codex and Droid share. Everything else in it stays as
 /// it is, in the same order, and doing it twice changes nothing.
 pub fn edit_shared(file: &mut Map<String, Value>, exe: &str, agent: Agent, install: bool) -> Result<()> {
     let bad = || Error::Usage(format!("the hooks for {} have an unexpected shape, so nothing was changed", agent.id()));
     let events = match agent {
         Agent::Codex => CODEX,
-        Agent::Gemini => GEMINI,
         Agent::Droid => DROID,
         _ => CLAUDE,
     };
@@ -430,8 +458,6 @@ fn folders(agent: Agent, home: &Path) -> Vec<PathBuf> {
         Agent::Cursor => vec![home.join(".cursor")],
         Agent::Copilot => from("COPILOT_HOME", ".copilot"),
         Agent::Droid => vec![home.join(".factory")],
-        // Antigravity uses the same folder, but not this file.
-        Agent::Gemini => vec![home.join(".gemini")].into_iter().filter(|f| f.join("settings.json").exists()).collect(),
         // T3 Code runs Antigravity with a configuration folder per account.
         Agent::Antigravity => {
             let accounts = std::fs::read_dir(home.join(".t3/userdata/providers/antigravity")).into_iter().flatten().flatten();
@@ -444,7 +470,7 @@ fn folders(agent: Agent, home: &Path) -> Vec<PathBuf> {
 /// The file in an agent's configuration that holds our hooks.
 fn hooks_file(agent: Agent) -> &'static str {
     match agent {
-        Agent::Claude | Agent::Gemini | Agent::Droid => "settings.json",
+        Agent::Claude | Agent::Droid => "settings.json",
         Agent::Codex | Agent::Antigravity | Agent::Cursor => "hooks.json",
         Agent::Pi => "extensions/dsk.ts",
         Agent::OpenCode => "plugins/dsk.ts",
@@ -593,7 +619,7 @@ fn remove_alias(home: &Path) -> Result<()> {
 /// Asks which of the agents on this Mac to set up. `None` when the user would
 /// rather not.
 fn ask_which(home: &Path) -> Result<Option<Vec<Harness>>> {
-    let here: Vec<(Harness, Vec<(PathBuf, PathBuf)>)> = HARNESSES.iter().map(|h| (*h, h.places(home))).filter(|(_, p)| !p.is_empty()).collect();
+    let here: Vec<(Harness, Vec<(PathBuf, PathBuf)>)> = HARNESSES.iter().filter(|h| h.is_installed(home)).map(|h| (*h, h.places(home))).collect();
     if here.is_empty() {
         return Ok(Some(Vec::new()));
     }
@@ -601,7 +627,7 @@ fn ask_which(home: &Path) -> Result<Option<Vec<Harness>>> {
     println!("{}\n", dim("Hooks note how much space each one adds, and a skill teaches it to use dsk."));
     let has_skill = |(_, skill): &(PathBuf, PathBuf)| read(skill).ok().flatten().is_some_and(|s| s.contains(SKILL_MARK));
     let note = |harness: &Harness, places: &[(PathBuf, PathBuf)]| {
-        let only = matches!(harness, Harness::Taught(_)).then_some("skill only");
+        let only = matches!(harness, Harness::Taught(..)).then_some("skill only");
         let done = places.iter().all(has_skill).then_some("already set up");
         only.into_iter().chain(done).collect::<Vec<_>>().join(", ")
     };
@@ -635,8 +661,10 @@ pub fn run(only: &[Harness], install: bool) -> Result<()> {
     let exe = std::env::current_exe().context("finding the dsk binary")?.to_string_lossy().into_owned();
     // Agents and scripts can't answer, so for them it is all or those named.
     let asks = install && only.is_empty() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let all = if only.is_empty() { HARNESSES } else { only };
-    let Some(wanted) = (if asks { ask_which(&home)? } else { Some(all.to_vec()) }) else { return Ok(()) };
+    // Removing also covers agents that have since been uninstalled.
+    let all = || HARNESSES.iter().copied().filter(|h| !install || h.is_installed(&home)).collect();
+    let answer = if asks { ask_which(&home)? } else { Some(if only.is_empty() { all() } else { only.to_vec() }) };
+    let Some(wanted) = answer else { return Ok(()) };
     let mut failed = false;
     for harness in &wanted {
         let places = harness.places(&home);
@@ -646,7 +674,7 @@ pub fn run(only: &[Harness], install: bool) -> Result<()> {
         for (folder, skill) in places {
             let hooks = match harness {
                 Harness::Tracked(agent) => edit(*agent, &folder.join(hooks_file(*agent)), &exe, install).map(Some),
-                Harness::Taught(_) => Ok(None),
+                Harness::Taught(..) => Ok(None),
             };
             let skill = edit_skill(&skill, install);
             let approve = *harness == Harness::Tracked(Agent::Codex) && install && matches!(hooks, Ok(Some(true)));
@@ -665,7 +693,7 @@ pub fn run(only: &[Harness], install: bool) -> Result<()> {
             }
         }
     }
-    if only.is_empty() && HARNESSES.iter().all(|h| h.places(&home).is_empty()) {
+    if install && only.is_empty() && !HARNESSES.iter().any(|h| h.is_installed(&home)) {
         println!("Found none of the agents dsk knows. `dsk setup --help` lists them.");
     }
     if asks {

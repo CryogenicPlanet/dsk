@@ -175,8 +175,8 @@ question. Scripts aren't asked, and get all of them.
 
 What it adds:
   Hooks     Record the space each session adds, and tell the agent when it is a lot. They never
-            approve or block a command. For claude, codex, opencode, cursor, gemini, copilot,
-            droid, antigravity and pi.
+            approve or block a command. For claude, codex, opencode, cursor, copilot, droid,
+            antigravity and pi.
   A skill   Teaches the agent to use dsk instead of `du` and `find -size`, and how to clean up.
             For those, and for amp, augment, cline, continue, crush, goose, grok, hermes, junie,
             kilo, kiro, openclaw, openhands, qwen, roo, trae and windsurf.

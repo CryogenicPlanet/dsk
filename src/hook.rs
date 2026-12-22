@@ -25,20 +25,18 @@ pub enum Agent {
     Pi,
     OpenCode,
     Cursor,
-    Gemini,
     Copilot,
     Droid,
 }
 
 impl Agent {
-    pub const ALL: [Agent; 9] = [
+    pub const ALL: [Agent; 8] = [
         Agent::Claude,
         Agent::Codex,
         Agent::Antigravity,
         Agent::Pi,
         Agent::OpenCode,
         Agent::Cursor,
-        Agent::Gemini,
         Agent::Copilot,
         Agent::Droid,
     ];
@@ -52,7 +50,6 @@ impl Agent {
             Agent::Pi => ["pi", "Pi", "pi "],
             Agent::OpenCode => ["opencode", "OpenCode", "opencode "],
             Agent::Cursor => ["cursor", "Cursor", "cursor-agent "],
-            Agent::Gemini => ["gemini", "Gemini CLI", "gemini "],
             Agent::Copilot => ["copilot", "GitHub Copilot", "copilot "],
             Agent::Droid => ["droid", "Droid", "droid "],
         }
@@ -182,20 +179,20 @@ pub fn parse(agent: Agent, text: &str) -> Result<Call> {
         }
         let cwd = if i.cwd.as_os_str().is_empty() { i.workspace_roots.into_iter().next().unwrap_or_default() } else { i.cwd };
         let command = string(&i.tool_input, "command");
-        // Gemini, Copilot and Droid don't number their commands. The same one
-        // twice at once then counts as one.
+        // Droid doesn't number its commands. The same one twice at once then
+        // counts as one.
         let action = if i.tool_use_id.is_empty() { command.clone() } else { i.tool_use_id };
         let event = match i.hook_event_name.as_str() {
             "SessionStart" | "sessionStart" => Event::Start,
-            "PreToolUse" | "preToolUse" | "BeforeTool" => {
-                // Where Cursor and Gemini say a command runs, if not in the project.
-                let dir = ["working_directory", "dir_path"].iter().find_map(|k| i.tool_input.get(k)?.as_str()).map_or_else(|| cwd.clone(), |d| cwd.join(d));
-                let asked = ["run_in_background", "is_background"].iter().any(|k| i.tool_input.get(k).and_then(Value::as_bool).unwrap_or(false));
+            "PreToolUse" | "preToolUse" => {
+                // Where Cursor says a command runs, if not in the project.
+                let dir = i.tool_input.get("working_directory").and_then(Value::as_str).map_or_else(|| cwd.clone(), |d| cwd.join(d));
+                let asked = i.tool_input.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
                 let background = asked || leaves_something_running(&command);
                 Event::Begin { action, command, dir, background }
             }
-            "PostToolUse" | "PostToolUseFailure" | "postToolUse" | "postToolUseFailure" | "AfterTool" => Event::End { action },
-            "Stop" | "stop" | "AfterAgent" | "Interrupt" => Event::Stop { background: !i.background_tasks.is_empty() },
+            "PostToolUse" | "PostToolUseFailure" | "postToolUse" | "postToolUseFailure" => Event::End { action },
+            "Stop" | "stop" | "Interrupt" => Event::Stop { background: !i.background_tasks.is_empty() },
             _ => Event::Other,
         };
         return Ok(Call { session, cwd, scratch: i.scratchpad_dir, event, name: i.hook_event_name });
@@ -226,7 +223,7 @@ pub fn parse(agent: Agent, text: &str) -> Result<Call> {
 /// Wraps text for the agent to read, in the form that agent expects.
 pub fn answer(agent: Agent, name: &str, text: Option<String>) -> Option<String> {
     match (agent, text) {
-        (Agent::Claude | Agent::Codex | Agent::Gemini | Agent::Droid, text) => {
+        (Agent::Claude | Agent::Codex | Agent::Droid, text) => {
             text.map(|t| json!({"hookSpecificOutput": {"hookEventName": name, "additionalContext": t}}).to_string())
         }
         (Agent::Antigravity, Some(t)) => Some(json!({"injectSteps": [{"systemMessage": {"systemMessage": t}}]}).to_string()),

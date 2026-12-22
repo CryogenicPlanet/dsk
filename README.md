@@ -126,7 +126,7 @@ Pi. It only reads the logs, and nothing leaves your Mac.
 
 | `dsk setup` adds      | For                                                                                               |
 | --------------------- | ------------------------------------------------------------------------------------------------- |
-| Hooks and the skill   | Claude Code, Codex, OpenCode, Cursor, Gemini CLI, GitHub Copilot CLI, Droid, Antigravity, Pi       |
+| Hooks and the skill   | Claude Code, Codex, OpenCode, Cursor, GitHub Copilot CLI, Droid, Antigravity, Pi                   |
 | The skill only        | Amp, Augment, Cline, Continue, Crush, Goose, Grok Build, Hermes Agent, Junie, Kilo Code, Kiro, OpenClaw, OpenHands, Qwen Code, Roo Code, Trae, Windsurf |
 
 Agents with hooks get the notes, and show up in `dsk agents`. The rest learn to use `dsk`, but aren't tracked.
