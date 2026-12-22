@@ -15,6 +15,8 @@ pub enum Request {
     Files { path: String, limit: usize },
     /// Folders by the size of the files directly inside, largest first.
     Heavy { path: String, limit: usize },
+    /// What `du` prints for these folders, down to a depth.
+    Du { paths: Vec<String>, depth: usize },
     Rescan,
     Stop,
     /// What one agent session added, by id or the start of it.
@@ -39,6 +41,7 @@ pub enum Response {
     Grow(Grow),
     Files(Files),
     Heavy(Heavy),
+    Du(Du),
     Session(Session),
     Agents(Agents),
     Note(Note),
@@ -192,6 +195,21 @@ pub struct Heavy {
     pub folders: Vec<String>,
     /// What the folders beyond the limit hold.
     pub left_out: u64,
+}
+
+/// Sizes as `du` counts them, one tree for each folder asked about.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Du {
+    pub folders: Vec<DuTree>,
+}
+
+/// Paths are relative to the folder asked about, which itself is "".
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DuTree {
+    pub total: u64,
+    /// In the order `du` prints them: what is inside a folder comes first.
+    pub rows: Vec<(String, u64)>,
+    pub unreadable: Vec<String>,
 }
 
 /// A session that made files in the folder asked about.

@@ -460,6 +460,90 @@ fn the_du_column_is_what_du_says() {
     }
 }
 
+#[test]
+fn folders_with_spare_blocks_are_read_again() {
+    use std::os::fd::AsRawFd;
+    let d = Dir::new("spare");
+    d.file("x", 1);
+    let file = fs::File::options().write(true).open(d.0.join("x")).unwrap();
+    let written = |hours: u64| file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600)).unwrap();
+    let hot = || {
+        let dir = d.0.as_os_str().as_bytes();
+        let nothing = scan::MeasuredFiles::default();
+        let known = scan::Known { files: &nothing, refresh: true };
+        scan::list(dir, 0, sys::lstat(dir).unwrap().dev, known, &mut sys::buffer()).hot
+    };
+    written(1);
+    assert!(!hot());
+    let mut more = libc::fstore_t { fst_flags: libc::F_ALLOCATEALL, fst_posmode: libc::F_PEOFPOSMODE, fst_offset: 0, fst_length: MB as i64, fst_bytesalloc: 0 };
+    // SAFETY: an open file, and the struct this command takes.
+    assert_eq!(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &raw mut more) }, 0);
+    written(1);
+    assert!(hot());
+    written(30);
+    assert!(!hot());
+}
+
+/// What `dsk --compatibility` prints, or `None` if it leaves it to `du`.
+fn as_du(d: &Dir, args: &[&str]) -> Option<crate::compat::Output> {
+    use crate::proto::{Request, Response};
+    let args: Vec<_> = args.iter().map(Into::into).collect();
+    crate::compat::answer(&crate::compat::plan(&args, false)?, |request| {
+        let Request::Du { paths, depth } = request else { panic!("{request:?}") };
+        let mut index = d.scan();
+        let top = sys::real_path(&d.0).unwrap();
+        let ids: Vec<NodeId> = paths.iter().map(|p| find(&index, p[top.len()..].trim_start_matches('/'))).collect();
+        crate::daemon::du(&mut index, &ids, *depth).map(Response::Du)
+    })
+}
+
+#[test]
+fn compatibility_mode_prints_what_du_prints() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Dir::new("compat");
+    d.file("t/a/deep/y", 3);
+    d.file("t/a/deep/er/z", 1);
+    d.clone("t/a/deep/y", "t/b/clone");
+    d.file("t/b c/w", 12);
+    d.file("top", 1);
+    fs::write(d.0.join("t/b/small"), [1; 5000]).unwrap();
+    // Both names are in one folder that gets a line, or in none that does.
+    d.link("t/b c/w", "t/b c/in/w");
+    std::os::unix::fs::symlink("a", d.0.join("t/link")).unwrap();
+    fs::create_dir_all(d.0.join("t/shut/in")).unwrap();
+    fs::set_permissions(d.0.join("t/shut"), fs::Permissions::from_mode(0)).unwrap();
+    let at = |rel: &str| d.0.join(rel).to_str().unwrap().to_owned();
+    let (t, a, b, link, slash, top) = (at("t"), at("t/a"), at("t/b"), at("t/link"), at("t/a/"), at("top"));
+    let lines = |bytes: &[u8]| {
+        let mut lines: Vec<String> = String::from_utf8(bytes.to_vec()).unwrap().lines().map(Into::into).collect();
+        lines.sort();
+        lines
+    };
+    let same: &[&[&str]] = &[
+        &["-s", &t], &["-sh", &t], &["-hs", "--", &t], &["-d1", &t], &["-hd", "1", &t], &["-kd0", &t], &["-hk", "-d1", &t], &["-kh", "-d1", &t],
+        &["-m", &a], &["-g", &a], &["--si", &a], &["-rP", &a], &[&a], &["-h", &slash], &["-csh", &a, &b, &top], &["-c", &b, &a], &["-x", &a],
+        &["-s", &link], &["-H", &link], &["-HP", &link], &["-h", &top],
+    ];
+    for args in same {
+        let real = Command::new("/usr/bin/du").args(*args).env_remove("BLOCKSIZE").output().unwrap();
+        let ours = as_du(&d, args).unwrap_or_else(|| panic!("{args:?} was left to du"));
+        assert_eq!(lines(&ours.out), lines(&real.stdout), "{args:?}");
+        assert_eq!(lines(&ours.errors), lines(&real.stderr), "{args:?}");
+        assert_eq!(ours.errors.is_empty(), real.status.success(), "{args:?}");
+    }
+    // Which line gets the hardlinked file depends on the order `du` walks in.
+    let left: &[&[&str]] = &[
+        &[&t], &["-a", &a], &["-A", &a], &["-l", &a], &["-L", &a], &["-n", &a], &["-I", "x", &a], &["-B", "1024", &a], &["-t", "1M", &a],
+        &["-sd1", &a], &["-as", &a], &["-d", "x", &a], &["-d-1", &a], &["-z", &a], &["--max-depth=1", &a], &["-d"], &["-s", &t, &a], &["-s", &a, &a],
+        &["-s", &at("nope")], &["-s", &at("t/shut")], &["-sh", "/"], &["-s", "/usr/bin"], &["-s", "/System/Volumes/Data"],
+    ];
+    for args in left {
+        assert!(as_du(&d, args).is_none(), "{args:?}");
+    }
+    assert!(crate::compat::plan(&["-s".into()], true).is_none() && crate::compat::plan(&["-sk".into()], true).is_some());
+    fs::set_permissions(d.0.join("t/shut"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// macOS reports no change in a file's folder when its twin elsewhere is
 /// deleted, so only the folder that did change is refreshed here.
 #[test]
@@ -771,6 +855,17 @@ mod sessions {
         assert!(edit_skill(&path, true).is_err() && edit_skill(&path, false).is_err());
         assert!(std::fs::read_to_string(&path).unwrap().ends_with("mine"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn setup_understands_which_agents_were_picked() {
+        use crate::setup::picked;
+        assert_eq!(picked("", 3), Some(vec![0, 1, 2]));
+        assert_eq!(picked("3 1", 3), Some(vec![0, 2]));
+        assert_eq!(picked("2,2, 3", 3), Some(vec![1, 2]));
+        for wrong in ["0", "4", "1 x", "-1", "yes"] {
+            assert_eq!(picked(wrong, 3), None, "{wrong}");
+        }
     }
 
     #[test]

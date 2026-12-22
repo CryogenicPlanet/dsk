@@ -35,6 +35,15 @@ impl Agent {
         }
     }
 
+    pub fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude Code",
+            Agent::Codex => "Codex",
+            Agent::Antigravity => "Antigravity",
+            Agent::Pi => "Pi",
+        }
+    }
+
     /// What a command that starts this agent contains.
     pub fn program(self) -> &'static str {
         match self {

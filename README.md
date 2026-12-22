@@ -26,7 +26,7 @@ Look at `node_modules`: `du` says 9.8 GB, but deleting it frees only 410 MB, bec
 ```sh
 curl -fsSL https://dsk.clanking.cryo.wtf/install | bash
 dsk          # the first run reads the whole disk, which takes about a minute
-dsk setup    # optional: tracks what your agents add, and teaches them dsk
+dsk setup    # optional: asks which agents to track, and teaches them dsk
 ```
 
 That's it! `dsk` stays up to date in the background from here on.
@@ -86,6 +86,19 @@ dsk why                   # where every byte is, including what no file scan can
 Add `--json` for exact bytes, or `--no-index` to read a folder straight from disk without the background process.
 
 </details>
+
+### Use it as `du`
+
+Add this to `~/.zshrc`, and `du` gets its answers from `dsk`:
+
+```sh
+alias du='dsk --compatibility'
+```
+
+It takes every option of macOS's `du` and prints the same numbers. The index answers `-s`, `-d`, `-h`, `-k`, `-m`, `-g`,
+`--si`, `-c`, `-x`, `-H` and `-P`. For anything it can't answer exactly, `dsk` runs the real `du`, which is as slow as ever:
+other options such as `-a` and `-I`, other drives, and folders that share a hardlinked file when each gets its own line.
+Folders are listed by name, so their order can differ.
 
 Every command explains itself: `dsk files --help` has examples and the fields `--json` prints.
 
@@ -155,7 +168,8 @@ after an update to get the latest one.
 **Hooks.** They record the space each session adds. They take about 25 milliseconds per command, and never approve or
 block one. If `dsk` is busy, a command waits 2.3 seconds at most. `dsk` keeps its records on your Mac for 30 days.
 
-`dsk setup claude pi` sets up only the agents you name. `dsk setup --remove` takes the hooks and the skill out
+`dsk setup` asks which agents you want. `dsk setup claude pi` sets up the ones you name without asking, and a script that
+names none gets all of them. `dsk setup --remove` takes the hooks and the skill out
 again.
 
 </details>
@@ -195,8 +209,8 @@ one disk, measured four ways:
 | **What's on disk, each block once**           |  793 GB |
 | The disk itself                               |  995 GB |
 
-You still see what `du` would say, in the DU SAYS column. `dsk` never runs `du`. It does the same sum with the same
-numbers, and a test compares the two.
+You still see what `du` would say, in the DU SAYS column. `dsk` does the same sum itself, and a
+test compares the two.
 
 <details>
 <summary>How it works</summary>
@@ -241,6 +255,8 @@ slow. A Linux version would really be a different tool.
   blocks in ON DISK and leaves them out of FREES. `dsk why` shows how many there are.
 - If that clone's twin is deleted later, macOS reports nothing, so FREES can be a few percent off until you run
   `dsk rescan`.
+- macOS can take back blocks that a new file didn't need without reporting it. `dsk` checks such files again for a day,
+  but ON DISK and DU SAYS can be slightly high until then.
 
 ## Uninstalling
 

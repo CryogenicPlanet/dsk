@@ -13,6 +13,11 @@ Examples:
   dsk session                What this agent session added and has not cleaned up
   dsk blame ~/code           Which agent sessions made the files in a folder
 
+Instead of du:
+  alias du='dsk --compatibility'
+  Takes every option of macOS's `du` and prints the same numbers, from the index when it can. What
+  the index can't answer exactly, such as -a, -I or another volume, runs the real `du`.
+
 Columns:
   ON DISK   Space it really uses. Blocks shared by clones or hardlinks count once.
   FREES     What you get back by deleting it. Go by this one when cleaning up.
@@ -20,7 +25,7 @@ Columns:
   Sizes are decimal, as in Finder: 1 GB is 1,000,000,000 bytes.
 
 For agents and scripts:
-  dsk only reads. It never deletes files and never asks a question.
+  dsk only reads. It never deletes files, and only `dsk setup` in a terminal asks a question.
   Answers include the changes made before you asked, or say that they are still catching up.
   The first run reads the whole disk, about a minute for a few million files. Until then, a
   question about one folder is answered straight from disk.
@@ -164,7 +169,10 @@ Examples:
 ";
 
 pub const SETUP: &str = "\
-For each agent it finds (Claude Code, Codex, Antigravity, Pi), it adds:
+In a terminal, it asks which of the agents on this Mac to set up: Claude Code, Codex, Antigravity
+and Pi. Name them to skip the question. Scripts aren't asked, and get all of them.
+
+For each one it adds:
   Hooks     Record the space each session adds, and tell the agent when it is a lot. They never
             approve or block a command.
   A skill   Teaches the agent to use dsk instead of `du` and `find -size`, and how to clean up.
@@ -173,9 +181,9 @@ Everything else in the agents' settings stays as it is. Run it again after updat
 the skill too. Codex skips new hooks until you approve them: open codex and run /hooks.
 
 Examples:
-  dsk setup
-  dsk setup claude pi        Only these agents
-  dsk setup --remove         Takes out the hooks and the skill
+  dsk setup                  Asks which agents
+  dsk setup claude pi        Only these agents, without asking
+  dsk setup --remove         Takes the hooks and the skill out of all of them
 ";
 
 pub const WHY: &str = "\

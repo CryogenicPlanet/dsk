@@ -5,7 +5,7 @@ use crate::hook::Agent;
 use crate::render::nice;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, IsTerminal, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -289,11 +289,59 @@ fn edit(agent: Agent, path: &Path, exe: &str, install: bool) -> Result<bool> {
     replace(path, old.as_deref(), &new)
 }
 
+const SKILL_FILE: &str = "skills/dsk/SKILL.md";
+
+/// Reads an answer such as "1 3" or "1,3" for a list of `count` items. Nothing
+/// means all of them, and `None` means it makes no sense.
+pub fn picked(answer: &str, count: usize) -> Option<Vec<usize>> {
+    let words: Vec<&str> = answer.split([' ', ',', '\t']).map(str::trim).filter(|w| !w.is_empty()).collect();
+    if words.is_empty() {
+        return Some((0..count).collect());
+    }
+    let mut all = words.into_iter().map(|w| w.parse::<usize>().ok().filter(|n| (1..=count).contains(n)).map(|n| n - 1)).collect::<Option<Vec<_>>>()?;
+    all.sort_unstable();
+    all.dedup();
+    Some(all)
+}
+
+/// Asks which of the agents on this Mac to set up. `None` when the user would
+/// rather not.
+fn ask_which(home: &Path) -> Result<Option<Vec<Agent>>> {
+    let here: Vec<(Agent, Vec<PathBuf>)> = Agent::ALL.into_iter().map(|a| (a, folders(a, home))).filter(|(_, f)| !f.is_empty()).collect();
+    if here.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    println!("dsk can note how much space each agent adds (hooks), and teach it to use dsk (a skill).\n");
+    for (i, (agent, folders)) in here.iter().enumerate() {
+        let done = folders.iter().all(|f| read(&f.join(SKILL_FILE)).ok().flatten().is_some_and(|s| s.contains(SKILL_MARK)));
+        println!("  {}  {}{}", i + 1, agent.name(), if done { "  (already set up)" } else { "" });
+    }
+    println!();
+    loop {
+        print!("Set up which? Enter for all, numbers such as 1 3, or q to cancel: ");
+        std::io::stdout().flush().context("asking")?;
+        let mut answer = String::new();
+        let read = std::io::stdin().read_line(&mut answer).context("reading your answer")?;
+        if read == 0 || matches!(answer.trim(), "q" | "Q") {
+            println!("Nothing was changed.");
+            return Ok(None);
+        }
+        if let Some(picked) = picked(answer.trim(), here.len()) {
+            println!();
+            return Ok(Some(picked.into_iter().map(|i| here[i].0).collect()));
+        }
+    }
+}
+
 /// Installs or removes the hooks and the skill, for the agents asked for or all
 /// that are set up on this Mac. One agent's trouble does not stop the others.
 pub fn run(only: &[Agent], install: bool) -> Result<()> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let exe = std::env::current_exe().context("finding the dsk binary")?.to_string_lossy().into_owned();
+    // Agents and scripts can't answer, so for them it is all or those named.
+    let asks = install && only.is_empty() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let answer = if asks { ask_which(&home)? } else { Some(only.to_vec()) };
+    let Some(only) = answer.as_deref() else { return Ok(()) };
     let mut failed = None;
     let mut found = false;
     for agent in Agent::ALL.into_iter().filter(|a| only.is_empty() || only.contains(a)) {
@@ -304,7 +352,7 @@ pub fn run(only: &[Agent], install: bool) -> Result<()> {
         for folder in folders {
             found = true;
             let hooks = folder.join(hooks_file(agent));
-            let skill = folder.join("skills/dsk/SKILL.md");
+            let skill = folder.join(SKILL_FILE);
             for (what, path, result) in [("hooks", &hooks, edit(agent, &hooks, &exe, install)), ("skill", &skill, edit_skill(&skill, install))] {
                 let done = match (&result, install) {
                     (Ok(true), true) => "added to",
@@ -326,6 +374,9 @@ pub fn run(only: &[Agent], install: bool) -> Result<()> {
     }
     if !found && only.is_empty() {
         println!("found none of the agents dsk knows: Claude Code, Codex, Antigravity, Pi");
+    }
+    if asks && found {
+        println!("\nTo have `du` answered by dsk too, add this line to ~/.zshrc:\n  alias du='dsk --compatibility'");
     }
     failed.map_or(Ok(()), Err)
 }

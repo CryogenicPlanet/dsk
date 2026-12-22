@@ -136,6 +136,20 @@ pub fn ask(request: &Request) -> Result<Response> {
     }
 }
 
+/// Asks a question that something else can answer too, so it does not wait for
+/// a scan. Starts the daemon if needed, so that it can answer the next one.
+pub fn ask_now(request: &Request) -> Option<Response> {
+    let paths = Paths::from_env();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match exchange(connect(&paths).ok()?, request).ok()? {
+            Response::Busy { phase: Phase::Loading, .. } if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Response::Busy { .. } | Response::Error { .. } => return None,
+            answer => return Some(answer),
+        }
+    }
+}
+
 pub fn stop() -> Result<()> {
     let paths = Paths::from_env();
     let Ok(stream) = UnixStream::connect(paths.socket()) else {

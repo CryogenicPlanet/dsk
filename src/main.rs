@@ -2,6 +2,7 @@ mod account;
 mod alerts;
 mod blame;
 mod client;
+mod compat;
 mod daemon;
 mod error;
 mod events;
@@ -40,6 +41,9 @@ struct Cli {
     /// With a folder, ls or top: show nested folders, 3 levels deep or as many as given (--tree 5)
     #[arg(long, global = true, value_name = "DEPTH", num_args = 0..=1, default_missing_value = "3", require_equals = true)]
     tree: Option<usize>,
+    /// Act as `du`: what follows are du's own options, and it prints what du would. Has to come first
+    #[arg(long, value_name = "DU OPTIONS", num_args = 0.., allow_hyphen_values = true)]
+    compatibility: Option<Vec<OsString>>,
     /// Folder to look into; leave out for an overview of the whole disk
     path: Option<PathBuf>,
     #[command(subcommand)]
@@ -122,7 +126,7 @@ enum Command {
     /// Track agent sessions and teach agents dsk, with hooks and a skill for each
     #[command(after_long_help = help::SETUP)]
     Setup {
-        /// Only these agents, instead of all
+        /// Only these agents; leave out to be asked
         #[arg(value_enum)]
         agents: Vec<hook::Agent>,
         /// Take the hooks and the skill out again
@@ -214,6 +218,12 @@ fn set_alerts(every: Option<u64>, below: Option<alerts::Level>, off: bool, reset
 
 fn main() -> std::process::ExitCode {
     build_time();
+    // Before clap, which would take du's options for its own.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == "--compatibility") {
+        end_with_the_reader(None);
+        return compat::run(&args.collect::<Vec<_>>());
+    }
     match run(Cli::parse_from(attach_depth(std::env::args_os()))) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
@@ -234,6 +244,9 @@ fn end_with_the_reader(command: Option<&Command>) {
 
 fn run(cli: Cli) -> Result<()> {
     end_with_the_reader(cli.command.as_ref());
+    if cli.compatibility.is_some() {
+        return Err(error::Error::Usage("--compatibility has to come first: dsk --compatibility -sh ~/code".into()));
+    }
     let direct = cli.no_index;
     let ask = |r: Request| if direct { daemon::answer_unindexed(&r) } else { client::ask(&r) };
     let look = |path: &Path, limit: usize, spread: bool| {
@@ -289,7 +302,7 @@ fn run(cli: Cli) -> Result<()> {
         Response::Status(s) => render::status(&s),
         Response::Session(s) => render::session(&s),
         Response::Agents(a) => render::agents(a, shown),
-        Response::Ok | Response::Note(_) | Response::Heavy(_) => println!("ok"),
+        Response::Ok | Response::Note(_) | Response::Heavy(_) | Response::Du(_) => println!("ok"),
         Response::Busy { .. } | Response::Error { .. } => {}
     }
     Ok(())

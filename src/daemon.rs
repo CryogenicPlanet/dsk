@@ -5,9 +5,9 @@ use crate::alerts;
 use crate::error::{Context, Error, Result};
 use crate::events::{self, Inbox, Watcher};
 use crate::history::History;
-use crate::index::{Index, Lookup, NONE, NodeId, ROOT, UNREADABLE};
+use crate::index::{Index, Lookup, NONE, NodeId, ROOT, Shared, UNREADABLE};
 use crate::ledger::{self, Ledger};
-use crate::proto::{Agents, Branch, Change, FileRow, Files, Grow, Heavy, List, Note, Phase, Place, Request, Response, Row, Session, Status, Tree};
+use crate::proto::{Agents, Branch, Change, Du, DuTree, FileRow, Files, Grow, Heavy, List, Note, Phase, Place, Request, Response, Row, Session, Status, Tree};
 use crate::scan::{self, Listing, Progress, Root};
 use crate::spread::spread;
 use crate::store::{self, JournalId};
@@ -931,6 +931,10 @@ impl Engine {
             Request::List { path, .. } | Request::Tree { path, .. } | Request::Grow { path, .. } | Request::Files { path, .. } | Request::Heavy { path, .. } => {
                 self.relative(path)?
             }
+            Request::Du { paths, .. } => {
+                let all = paths.iter().map(|p| self.relative(p)).collect::<Result<Vec<_>>>()?;
+                all.into_iter().reduce(common_folder).unwrap_or_default()
+            }
             _ => b"",
         };
         if lock(&self.live).as_ref().is_some_and(|live| self.much_changed(live, scope)) {
@@ -959,6 +963,12 @@ impl Engine {
             Request::Heavy { path, limit } => {
                 let id = self.find(live, &path)?;
                 Response::Heavy(heavy(&live.index, "", id, limit))
+            }
+            // A script can't be told that this may be out of date.
+            Request::Du { .. } if catching_up => return Err(Error::Daemon("still catching up".into())),
+            Request::Du { paths, depth } => {
+                let ids = paths.iter().map(|p| self.find(live, p)).collect::<Result<Vec<_>>>()?;
+                Response::Du(du(&mut live.index, &ids, depth).ok_or_else(|| Error::Daemon("only du can tell".into()))?)
             }
             Request::Grow { path, seconds, limit } => Response::Grow(self.grow(live, &path, seconds, limit, catching_up)?),
             Request::Files { path, limit } => Response::Files(self.files(live, &path, limit)?),
@@ -1347,6 +1357,79 @@ fn heavy(index: &Index, prefix: &str, top: NodeId, limit: usize) -> Heavy {
     let left_out = found.iter().skip(limit).map(|(bytes, _)| bytes).sum();
     let folders = found.iter().take(limit).map(|(_, n)| format_path(index, prefix, *n)).collect();
     Heavy { path: format_path(index, prefix, top), folders, left_out }
+}
+
+/// The deepest folder that holds both.
+fn common_folder<'a>(a: &'a [u8], b: &[u8]) -> &'a [u8] {
+    let same = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let ends = |path: &[u8]| path.len() == same || path[same] == b'/';
+    if ends(a) && ends(b) {
+        return &a[..same];
+    }
+    &a[..a[..same].iter().rposition(|c| *c == b'/').unwrap_or(0)]
+}
+
+/// Above this many folders, sending them costs more than it saves.
+const MOST_DU_ROWS: usize = 200_000;
+
+/// What `du` prints for these folders, none of which is inside another.
+///
+/// `du` counts a hardlinked file only in the first folder where it meets it. If
+/// two folders that get a line each hold the same file, the numbers depend on
+/// that order, which the index doesn't know. Then the answer is `None`.
+pub fn du(index: &mut Index, folders: &[NodeId], depth: usize) -> Option<Du> {
+    index.accounts();
+    let index = &*index;
+    let totals = index.accounts.as_ref()?;
+    let first = folders.iter().copied().min()?;
+    let mut listed: Vec<Vec<(NodeId, String)>> = Vec::with_capacity(folders.len());
+    let mut shown: FxHashSet<NodeId> = FxHashSet::default();
+    for folder in folders {
+        // Parents first and names backwards, then all of it reversed.
+        let mut order = Vec::new();
+        let mut stack = vec![(*folder, String::new(), 0)];
+        while let Some((id, path, level)) = stack.pop() {
+            if level < depth {
+                let mut kids: Vec<NodeId> = index.children(id).collect();
+                kids.sort_unstable_by_key(|k| index.name(*k));
+                for kid in kids {
+                    let name = std::str::from_utf8(index.name(kid)).ok()?;
+                    stack.push((kid, if path.is_empty() { name.into() } else { format!("{path}/{name}") }, level + 1));
+                }
+            }
+            shown.insert(id);
+            if shown.len() > MOST_DU_ROWS {
+                return None;
+            }
+            order.push((id, path));
+        }
+        order.reverse();
+        listed.push(order);
+    }
+    // The nearest folder with a line. A parent's id is smaller than its children's.
+    let line_of = |dir: NodeId| std::iter::successors(Some(dir), |n| Some(index.parent[*n as usize])).take_while(|n| *n != NONE && *n >= first).find(|n| shown.contains(n));
+    let ambiguous = |links: &[Shared]| {
+        let mut lines = links.iter().filter_map(|l| line_of(l.dir));
+        lines.next().is_some_and(|one| lines.any(|other| other != one))
+    };
+    if shown.len() > 1 && index.linked.chunk_by(|a, b| a.ino == b.ino).any(|links| links.len() > 1 && ambiguous(links)) {
+        return None;
+    }
+    let unreadable = |id: NodeId| index.flags[id as usize] & UNREADABLE != 0;
+    let mut closed: Vec<Vec<String>> = vec![Vec::new(); folders.len()];
+    for id in (first..index.len() as NodeId).filter(|id| unreadable(*id)) {
+        let above = std::iter::successors(Some(id), |n| Some(index.parent[*n as usize])).take_while(|n| *n != NONE && *n >= first);
+        let Some(at) = above.into_iter().find_map(|n| folders.iter().position(|f| *f == n)) else { continue };
+        let (whole, top) = (index.path(id), index.path(folders[at]));
+        let inside = whole.get(top.len()..).unwrap_or_default();
+        closed[at].push(String::from_utf8(inside.strip_prefix(b"/").unwrap_or(inside).to_vec()).ok()?);
+    }
+    let trees = folders.iter().zip(listed).zip(closed).map(|((folder, order), unreadable_inside)| DuTree {
+        total: totals.du[*folder as usize],
+        rows: order.into_iter().filter(|(id, _)| !unreadable(*id)).map(|(id, path)| (path, totals.du[id as usize])).collect(),
+        unreadable: unreadable_inside,
+    });
+    Some(Du { folders: trees.collect() })
 }
 
 /// The folder a request can be answered for without the index.
