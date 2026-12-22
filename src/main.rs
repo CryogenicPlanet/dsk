@@ -5,6 +5,7 @@ mod client;
 mod daemon;
 mod error;
 mod events;
+mod help;
 mod history;
 mod hook;
 mod index;
@@ -26,17 +27,17 @@ use proto::{Request, Response};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// Fast, honest disk usage for APFS. Run it bare for an overview.
+/// Shows where this Mac's disk space went, and which AI agent used it
 #[derive(Parser)]
-#[command(version, about, args_conflicts_with_subcommands = false, subcommand_precedence_over_arg = true)]
+#[command(version, after_long_help = help::MAIN, args_conflicts_with_subcommands = false, subcommand_precedence_over_arg = true)]
 struct Cli {
     /// Print JSON instead of a table
     #[arg(long, global = true)]
     json: bool,
-    /// Read folders directly from disk, without the background index
+    /// With a folder, ls, top or blame: read straight from disk, without the background index
     #[arg(long, global = true)]
     no_index: bool,
-    /// Show nested folders, 3 levels deep or as many as given: --tree, --tree 5
+    /// With a folder, ls or top: show nested folders, 3 levels deep or as many as given (--tree 5)
     #[arg(long, global = true, value_name = "DEPTH", num_args = 0..=1, default_missing_value = "3", require_equals = true)]
     tree: Option<usize>,
     /// Folder to look into; leave out for an overview of the whole disk
@@ -48,6 +49,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Sizes of the folders inside a folder
+    #[command(after_long_help = help::LS)]
     Ls {
         #[arg(default_value = ".")]
         path: PathBuf,
@@ -55,6 +57,7 @@ enum Command {
         limit: usize,
     },
     /// The folders that best explain where space is, at any depth
+    #[command(after_long_help = help::TOP)]
     Top {
         #[arg(default_value = "/")]
         path: PathBuf,
@@ -62,6 +65,7 @@ enum Command {
         limit: usize,
     },
     /// What grew and shrank recently
+    #[command(after_long_help = help::GROW)]
     Grow {
         #[arg(default_value = "/")]
         path: PathBuf,
@@ -72,6 +76,7 @@ enum Command {
         limit: usize,
     },
     /// Largest single files (32 MB and up)
+    #[command(after_long_help = help::FILES)]
     Files {
         #[arg(default_value = "/")]
         path: PathBuf,
@@ -79,18 +84,19 @@ enum Command {
         limit: usize,
     },
     /// What an agent session added to the disk and has not cleaned up
+    #[command(after_long_help = help::SESSION)]
     Session {
-        /// Session id or the start of it; agents can leave it out
+        /// Session id or the start of it; leave out for the session this runs in
         id: Option<String>,
     },
     /// Every agent session, by how much space it still holds
+    #[command(after_long_help = help::AGENTS)]
     Agents {
         #[arg(short = 'n', long, default_value_t = 20)]
         limit: usize,
     },
     /// Which agent sessions made a folder's files, going by their transcripts
-    ///
-    /// Also covers sessions from before `dsk setup`.
+    #[command(after_long_help = help::BLAME)]
     Blame {
         #[arg(default_value = "/")]
         path: PathBuf,
@@ -98,6 +104,7 @@ enum Command {
         limit: usize,
     },
     /// When agents are told about the space they added
+    #[command(after_long_help = help::ALERTS)]
     Alerts {
         /// Tell them each time a session adds this much: 1gb, 500mb
         #[arg(long, value_name = "SIZE", value_parser = alerts::parse_size)]
@@ -112,12 +119,13 @@ enum Command {
         #[arg(long)]
         reset: bool,
     },
-    /// Track agent sessions, by adding hooks to the agents on this Mac
+    /// Track agent sessions and teach agents dsk, with hooks and a skill for each
+    #[command(after_long_help = help::SETUP)]
     Setup {
         /// Only these agents, instead of all
         #[arg(value_enum)]
         agents: Vec<hook::Agent>,
-        /// Take the hooks out again
+        /// Take the hooks and the skill out again
         #[arg(long)]
         remove: bool,
     },
@@ -128,8 +136,10 @@ enum Command {
         agent: hook::Agent,
     },
     /// Where every byte of the disk is, including what no file scan can see
+    #[command(after_long_help = help::WHY)]
     Why,
     /// Health of the background index
+    #[command(after_long_help = help::STATUS)]
     Status,
     /// Throw the index away and scan again
     Rescan,
@@ -213,7 +223,17 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// Lets `dsk | head` end quietly instead of failing to print. Hooks and the
+/// daemon keep going when nobody listens.
+fn end_with_the_reader(command: Option<&Command>) {
+    if !matches!(command, Some(Command::Hook { .. } | Command::Daemon)) {
+        // SAFETY: only sets a signal's default action, before any thread starts.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+}
+
 fn run(cli: Cli) -> Result<()> {
+    end_with_the_reader(cli.command.as_ref());
     let direct = cli.no_index;
     let ask = |r: Request| if direct { daemon::answer_unindexed(&r) } else { client::ask(&r) };
     let look = |path: &Path, limit: usize, spread: bool| {

@@ -531,7 +531,7 @@ fn pure_clone_that_gains_a_hardlink_stays_exact() {
 mod sessions {
     use crate::alerts::{Alerts, Level, parse_level, parse_size};
     use crate::hook::{Agent, Event, answer, parse};
-    use crate::setup::{edit_antigravity, edit_shared, rewrite};
+    use crate::setup::{edit_antigravity, edit_shared, edit_skill, rewrite};
     use crate::sys::Space;
     use crate::ledger::{Change, Ledger, Reach, Target, Verdict, Who};
     use serde_json::{Map, Value, json};
@@ -749,6 +749,57 @@ mod sessions {
         assert_eq!(file["dsk"]["PreInvocation"][0]["type"], "command");
         let after: Value = serde_json::from_str(&rewrite(&both, |f| edit_antigravity(f, "/dsk", false)).unwrap()).unwrap();
         assert_eq!(after.to_string(), other);
+    }
+
+    #[test]
+    fn setup_only_touches_its_own_skill() {
+        let dir = std::env::temp_dir().join(format!("dsk-skill-{}", std::process::id()));
+        let path = dir.join("skills/dsk/SKILL.md");
+        assert!(!edit_skill(&path, false).unwrap() && !dir.exists());
+        assert!(edit_skill(&path, true).unwrap() && !edit_skill(&path, true).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        let description = text.lines().find_map(|l| l.strip_prefix("description: ")).unwrap();
+        // Agents skip a skill with a longer one, or one that is not plain YAML.
+        assert!(text.starts_with("---\nname: dsk\n") && description.len() <= 1024 && !description.contains(": ") && !description.contains(" #"));
+        // An older version of ours is updated.
+        std::fs::write(&path, text.replace("milliseconds", "a while")).unwrap();
+        assert!(edit_skill(&path, true).unwrap() && std::fs::read_to_string(&path).unwrap() == text);
+        // What the user keeps beside it stays, and so does a skill of their own.
+        std::fs::write(path.with_file_name("notes.md"), "mine").unwrap();
+        assert!(edit_skill(&path, false).unwrap() && !path.exists() && path.with_file_name("notes.md").exists());
+        std::fs::write(&path, "---\nname: dsk\n---\nmine").unwrap();
+        assert!(edit_skill(&path, true).is_err() && edit_skill(&path, false).is_err());
+        assert!(std::fs::read_to_string(&path).unwrap().ends_with("mine"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn documented_commands_exist() {
+        use crate::help::*;
+        use clap::Parser;
+        let skill = include_str!("skill.md");
+        let help = [MAIN, LS, TOP, GROW, FILES, SESSION, AGENTS, BLAME, ALERTS, SETUP, WHY, STATUS].join("\n");
+        // Examples stand at the start of a line, before a comment, and other
+        // mentions stand in backticks.
+        let examples = help.lines().chain(skill.lines()).map(str::trim_start).filter(|l| l.starts_with("dsk ") && !l.starts_with("dsk only"));
+        let examples = examples.map(|l| l.split("  ").next().unwrap_or(l).split(['|', '#']).next().unwrap_or(l));
+        let mentions = [&help, skill].into_iter().flat_map(|t| t.split('`').skip(1).step_by(2)).filter(|m| m.starts_with("dsk "));
+        let all: Vec<&str> = examples.chain(mentions).map(str::trim).collect();
+        assert!(all.len() > 40, "{all:?}");
+        for line in all {
+            let words = line.split_whitespace().map(|w| if w == "COMMAND" || w == "<command>" { "ls" } else { w });
+            let parsed = crate::Cli::try_parse_from(crate::attach_depth(words.map(Into::into)));
+            let fine = parsed.as_ref().map_or_else(|e| e.kind() == clap::error::ErrorKind::DisplayHelp, |_| true);
+            assert!(fine, "{line}: {:?}", parsed.err());
+            // Otherwise a misspelt command passes as the name of a folder.
+            let second = line.split_whitespace().nth(1).unwrap_or_default();
+            let known = second.is_empty() || second.starts_with(['-', '~', '<']) || second == "DIR" || second == "COMMAND" || help_lists(second);
+            assert!(known, "{line}");
+        }
+    }
+
+    fn help_lists(name: &str) -> bool {
+        <crate::Cli as clap::CommandFactory>::command().find_subcommand(name).is_some()
     }
 
     #[test]

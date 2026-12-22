@@ -91,7 +91,8 @@ fn connect(paths: &Paths) -> Result<UnixStream> {
 ///
 /// A question about one folder does not wait for the whole disk: with no index
 /// yet, it is answered from disk first, and the daemon starts afterwards so the
-/// two scans do not compete.
+/// two scans do not compete. It is also read from disk in a sandbox that blocks
+/// the daemon.
 pub fn ask(request: &Request) -> Result<Response> {
     let paths = Paths::from_env();
     let one_folder = daemon::folder(request).is_some_and(|path| path != VOLUME);
@@ -104,6 +105,7 @@ pub fn ask(request: &Request) -> Result<Response> {
     let mut shown = false;
     loop {
         let stream = match connect(&paths) {
+            Err(Error::Sandboxed) if one_folder => return daemon::answer_unindexed(request),
             Err(Error::Sandboxed) => return daemon::answer_saved(&paths, request),
             other => other?,
         };

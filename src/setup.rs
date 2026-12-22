@@ -1,4 +1,4 @@
-//! `dsk setup`: adds our hooks to each coding agent's own configuration.
+//! `dsk setup`: adds our hooks and skill to each coding agent's own configuration.
 
 use crate::error::{Context, Error, Result};
 use crate::hook::Agent;
@@ -10,6 +10,9 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const PI_EXTENSION: &str = include_str!("pi-extension.ts");
+const SKILL: &str = include_str!("skill.md");
+/// In every version of the skill, to tell it from one the user wrote.
+const SKILL_MARK: &str = "<!-- Installed by `dsk setup`";
 const NAME: &str = "dsk";
 
 fn command(exe: &str, agent: Agent) -> String {
@@ -215,23 +218,54 @@ fn read(path: &Path) -> Result<Option<String>> {
     }
 }
 
-/// The files to edit for an agent. Empty when it is not installed.
-fn files(agent: Agent, home: &Path) -> Vec<PathBuf> {
-    let from = |variable: &str, default: &str| std::env::var_os(variable).map_or_else(|| home.join(default), PathBuf::from);
-    let inside = |dir: PathBuf, file: &str| if dir.is_dir() { vec![dir.join(file)] } else { Vec::new() };
-    match agent {
-        Agent::Claude => inside(from("CLAUDE_CONFIG_DIR", ".claude"), "settings.json"),
-        Agent::Codex => inside(from("CODEX_HOME", ".codex"), "hooks.json"),
-        Agent::Pi => inside(from("PI_CODING_AGENT_DIR", ".pi/agent"), "extensions/dsk.ts"),
+/// Where an agent keeps its configuration. Empty when it is not installed.
+fn folders(agent: Agent, home: &Path) -> Vec<PathBuf> {
+    let from = |variable: &str, default: &str| vec![std::env::var_os(variable).map_or_else(|| home.join(default), PathBuf::from)];
+    let folders = match agent {
+        Agent::Claude => from("CLAUDE_CONFIG_DIR", ".claude"),
+        Agent::Codex => from("CODEX_HOME", ".codex"),
+        Agent::Pi => from("PI_CODING_AGENT_DIR", ".pi/agent"),
         // T3 Code runs Antigravity with a configuration folder per account.
         Agent::Antigravity => {
             let accounts = std::fs::read_dir(home.join(".t3/userdata/providers/antigravity")).into_iter().flatten().flatten();
-            std::iter::once(home.join(".gemini"))
-                .chain(accounts.map(|a| a.path()))
-                .flat_map(|dir| inside(dir.join("config"), "hooks.json"))
-                .collect()
+            std::iter::once(home.join(".gemini")).chain(accounts.map(|a| a.path())).map(|dir| dir.join("config")).collect()
         }
+    };
+    folders.into_iter().filter(|dir| dir.is_dir()).collect()
+}
+
+/// The file in an agent's configuration that holds our hooks.
+fn hooks_file(agent: Agent) -> &'static str {
+    match agent {
+        Agent::Claude => "settings.json",
+        Agent::Codex | Agent::Antigravity => "hooks.json",
+        Agent::Pi => "extensions/dsk.ts",
     }
+}
+
+/// Writes or deletes a file that is wholly ours, unless `ours` says that what
+/// is there now is not.
+fn own_file(path: &Path, old: Option<&str>, new: &str, install: bool, ours: impl Fn(&str) -> bool) -> Result<bool> {
+    if old.is_some_and(|o| !ours(o)) {
+        return Err(Error::Usage(format!("{} is not from dsk, so nothing was changed", path.display())));
+    }
+    if !install {
+        return Ok(old.is_some() && std::fs::remove_file(path).context(path.display().to_string()).map(|()| true)?);
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).context(dir.display().to_string())?;
+    }
+    replace(path, old, new)
+}
+
+/// Installs or removes the skill in an agent's `skills` folder.
+pub fn edit_skill(path: &Path, install: bool) -> Result<bool> {
+    let changed = own_file(path, read(path)?.as_deref(), SKILL, install, |old| old.contains(SKILL_MARK))?;
+    if let Some(dir) = path.parent().filter(|_| changed && !install) {
+        // Fails when something else is in there, which is then kept.
+        let _ = std::fs::remove_dir(dir);
+    }
+    Ok(changed)
 }
 
 fn edit(agent: Agent, path: &Path, exe: &str, install: bool) -> Result<bool> {
@@ -242,18 +276,8 @@ fn edit(agent: Agent, path: &Path, exe: &str, install: bool) -> Result<bool> {
     let path = &path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let old = read(path)?;
     if agent == Agent::Pi {
-        let first = PI_EXTENSION.lines().next();
-        if old.as_ref().is_some_and(|o| o.lines().next() != first) {
-            return Err(Error::Usage(format!("{} is not from dsk, so nothing was changed", path.display())));
-        }
-        if !install {
-            return Ok(old.is_some() && std::fs::remove_file(path).context(path.display().to_string()).map(|()| true)?);
-        }
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).context(dir.display().to_string())?;
-        }
-        let quoted = serde_json::to_string(exe)?;
-        return replace(path, old.as_deref(), &PI_EXTENSION.replace("\"__DSK__\"", &quoted));
+        let new = PI_EXTENSION.replace("\"__DSK__\"", &serde_json::to_string(exe)?);
+        return own_file(path, old.as_deref(), &new, install, |old| old.lines().next() == PI_EXTENSION.lines().next());
     }
     if old.is_none() && !install {
         return Ok(false);
@@ -265,37 +289,37 @@ fn edit(agent: Agent, path: &Path, exe: &str, install: bool) -> Result<bool> {
     replace(path, old.as_deref(), &new)
 }
 
-/// Installs or removes the hooks, for the agents asked for or all that are set
-/// up on this Mac. One agent's trouble does not stop the others.
+/// Installs or removes the hooks and the skill, for the agents asked for or all
+/// that are set up on this Mac. One agent's trouble does not stop the others.
 pub fn run(only: &[Agent], install: bool) -> Result<()> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let exe = std::env::current_exe().context("finding the dsk binary")?.to_string_lossy().into_owned();
     let mut failed = None;
     let mut found = false;
     for agent in Agent::ALL.into_iter().filter(|a| only.is_empty() || only.contains(a)) {
-        let files = files(agent, &home);
-        if files.is_empty() && only.contains(&agent) {
+        let folders = folders(agent, &home);
+        if folders.is_empty() && only.contains(&agent) {
             println!("{:<12} not set up on this Mac", agent.id());
         }
-        for path in files {
+        for folder in folders {
             found = true;
-            let shown = nice(&path.to_string_lossy());
-            match edit(agent, &path, &exe, install) {
-                Ok(changed) => {
-                    let done = match (changed, install) {
-                        (true, true) => "added hooks to",
-                        (true, false) => "removed hooks from",
-                        (false, true) => "already up to date in",
-                        (false, false) => "nothing to remove from",
-                    };
-                    println!("{:<12} {done} {shown}", agent.id());
-                    if agent == Agent::Codex && changed && install {
-                        println!("{:<12} Codex skips new hooks until you approve them: open codex and run /hooks", "");
+            let hooks = folder.join(hooks_file(agent));
+            let skill = folder.join("skills/dsk/SKILL.md");
+            for (what, path, result) in [("hooks", &hooks, edit(agent, &hooks, &exe, install)), ("skill", &skill, edit_skill(&skill, install))] {
+                let done = match (&result, install) {
+                    (Ok(true), true) => "added to",
+                    (Ok(true), false) => "removed from",
+                    (Ok(false), true) => "already up to date in",
+                    (Ok(false), false) => "nothing to remove from",
+                    (Err(e), _) => {
+                        println!("{:<12} {what}: {e}", agent.id());
+                        failed = Some(Error::Usage("not everything was changed".into()));
+                        continue;
                     }
-                }
-                Err(e) => {
-                    println!("{:<12} {e}", agent.id());
-                    failed = Some(Error::Usage("some hooks were not changed".into()));
+                };
+                println!("{:<12} {what} {done} {}", agent.id(), nice(&path.to_string_lossy()));
+                if what == "hooks" && agent == Agent::Codex && install && matches!(result, Ok(true)) {
+                    println!("{:<12} Codex skips new hooks until you approve them: open codex and run /hooks", "");
                 }
             }
         }

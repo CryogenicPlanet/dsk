@@ -26,7 +26,7 @@ Look at `node_modules`: `du` says 9.8 GB, but deleting it frees only 410 MB, bec
 ```sh
 curl -fsSL https://dsk.slop.cryo.wtf/install | bash
 dsk          # the first run reads the whole disk, which takes about a minute
-dsk setup    # optional: tracks what your agents add
+dsk setup    # optional: tracks what your agents add, and teaches them dsk
 ```
 
 That's it! `dsk` stays up to date in the background from here on.
@@ -87,6 +87,8 @@ Add `--json` for exact bytes, or `--no-index` to read a folder straight from dis
 
 </details>
 
+Every command explains itself: `dsk files --help` has examples and the fields `--json` prints.
+
 ## See which agent used it
 
 Agents fill disks with builds, worktrees, and scratch files, then move on. After `dsk setup`, an agent gets a note
@@ -144,12 +146,17 @@ worked there in the two hours before, or was one of several. Check before you de
 </details>
 
 <details>
-<summary>What the hooks do to your agents</summary>
+<summary>What <code>dsk setup</code> adds to your agents</summary>
 
-They add about 25 milliseconds to each command, and never approve or block one. If `dsk` is busy, a command waits
-2.3 seconds at most. `dsk` keeps its records on your Mac for 30 days.
+**A skill.** It tells an agent to reach for `dsk` instead of `du` or `find -size`, and to ask you before it deletes
+anything it didn't make. [It's short](src/skill.md), and points to `dsk --help` for the rest. Run `dsk setup` again
+after an update to get the latest one.
 
-`dsk setup claude pi` sets up only the agents you name. `dsk setup --remove` takes the hooks out again.
+**Hooks.** They record the space each session adds. They take about 25 milliseconds per command, and never approve or
+block one. If `dsk` is busy, a command waits 2.3 seconds at most. `dsk` keeps its records on your Mac for 30 days.
+
+`dsk setup claude pi` sets up only the agents you name. `dsk setup --remove` takes the hooks and the skill out
+again.
 
 </details>
 
