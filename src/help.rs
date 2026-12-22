@@ -97,8 +97,9 @@ JSON:
 ";
 
 pub const SESSION: &str = "\
-Needs the hooks from `dsk setup`. Inside Claude Code, Codex and Antigravity, leave the id out to
-mean the current session. Pi's id is in the note it gets when a session starts.
+Needs the hooks from `dsk setup`. Inside Claude Code, Codex, Antigravity, OpenCode and GitHub
+Copilot, leave the id out to mean the current session. Other agents get their id in a note when a
+session starts.
 
 The answer has three groups:
   In its scratch folder      Certainly its own.
@@ -169,13 +170,16 @@ Examples:
 ";
 
 pub const SETUP: &str = "\
-In a terminal, it asks which of the agents on this Mac to set up: Claude Code, Codex, Antigravity
-and Pi. Name them to skip the question. Scripts aren't asked, and get all of them.
+In a terminal, it lists the agents on this Mac and asks which to set up. Name them to skip the
+question. Scripts aren't asked, and get all of them.
 
-For each one it adds:
+What it adds:
   Hooks     Record the space each session adds, and tell the agent when it is a lot. They never
-            approve or block a command.
+            approve or block a command. For claude, codex, opencode, cursor, gemini, copilot,
+            droid, antigravity and pi.
   A skill   Teaches the agent to use dsk instead of `du` and `find -size`, and how to clean up.
+            For those, and for amp, augment, cline, continue, crush, goose, grok, hermes, junie,
+            kilo, kiro, openclaw, openhands, qwen, roo, trae and windsurf.
 
 In a terminal it also offers to add an alias to ~/.zshrc that has dsk answer `du`.
 

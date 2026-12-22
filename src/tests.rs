@@ -615,7 +615,7 @@ fn pure_clone_that_gains_a_hardlink_stays_exact() {
 mod sessions {
     use crate::alerts::{Alerts, Level, parse_level, parse_size};
     use crate::hook::{Agent, Event, answer, parse};
-    use crate::setup::{edit_antigravity, edit_shared, edit_skill, rewrite};
+    use crate::setup::{edit_antigravity, edit_cursor, edit_droid, edit_shared, edit_skill, rewrite};
     use crate::sys::Space;
     use crate::ledger::{Change, Ledger, Reach, Target, Verdict, Who};
     use serde_json::{Map, Value, json};
@@ -872,14 +872,21 @@ mod sessions {
     }
 
     #[test]
-    fn setup_understands_which_agents_were_picked() {
-        use crate::setup::picked;
-        assert_eq!(picked("", 3), Some(vec![0, 1, 2]));
-        assert_eq!(picked("3 1", 3), Some(vec![0, 2]));
-        assert_eq!(picked("2,2, 3", 3), Some(vec![1, 2]));
-        for wrong in ["0", "4", "1 x", "-1", "yes"] {
-            assert_eq!(picked(wrong, 3), None, "{wrong}");
-        }
+    fn a_list_is_chosen_from_with_the_keyboard() {
+        use crate::pick::{Choice, Key, Next};
+        let press = |many: bool, keys: &[Key]| {
+            let mut choice = Choice { at: 0, on: vec![true; 3], many };
+            let last = keys.iter().map(|k| choice.press(*k)).last().unwrap();
+            (choice.at, choice.on, last)
+        };
+        let space = Key::Char(' ');
+        assert_eq!(press(true, &[space, Key::Down, Key::Down, space, Key::Enter]), (2, vec![false, true, false], Next::Done));
+        assert_eq!(press(true, &[Key::Up, Key::Char('j')]), (0, vec![true; 3], Next::Continue), "it wraps around");
+        assert_eq!(press(true, &[Key::Char('a')]).1, [false; 3]);
+        assert_eq!(press(true, &[space, Key::Char('a')]).1, [true; 3]);
+        assert_eq!(press(true, &[Key::Char('2'), Key::Char('9')]), (1, vec![true, false, true], Next::Continue));
+        assert_eq!(press(false, &[Key::Down, space, Key::Enter]), (1, vec![true; 3], Next::Done));
+        assert_eq!(press(true, &[Key::Cancel]).2, Next::Cancelled);
     }
 
     #[test]
@@ -935,8 +942,71 @@ mod sessions {
 
         // Silence must never read as a decision about the command.
         assert_eq!(answer(Agent::Antigravity, "PreToolUse", None).as_deref(), Some("{}"));
-        assert!([Agent::Claude, Agent::Codex, Agent::Pi].into_iter().all(|a| answer(a, "PreToolUse", None).is_none()));
+        assert!(Agent::ALL.into_iter().filter(|a| *a != Agent::Antigravity).all(|a| answer(a, "PreToolUse", None).is_none()));
         assert_eq!(answer(Agent::Pi, "PostToolUse", Some("hi".into())).as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn hooks_understand_agents_that_differ_from_claude() {
+        let read = |agent, input: Value| parse(agent, &input.to_string()).unwrap();
+        // Cursor names the session twice at the start, and once later.
+        let cursor = json!({"session_id": "s", "conversation_id": "s", "hook_event_name": "sessionStart", "workspace_roots": ["/w", "/x"]});
+        let call = read(Agent::Cursor, cursor);
+        assert_eq!((call.session.as_str(), call.cwd, call.event), ("s", std::path::PathBuf::from("/w"), Event::Start));
+        let cursor = json!({"conversation_id": "s", "hook_event_name": "preToolUse", "tool_use_id": "u", "cwd": "/w",
+            "tool_input": {"command": "make", "working_directory": "/x"}});
+        assert_eq!(read(Agent::Cursor, cursor).event, Event::Begin { action: "u".into(), command: "make".into(), dir: "/x".into(), background: false });
+        // Without an id, a command's text pairs its end with its start.
+        let gemini = |event: &str| json!({"session_id": "s", "cwd": "/w", "hook_event_name": event, "tool_input": {"command": "make", "dir_path": "sub"}});
+        assert_eq!(read(Agent::Gemini, gemini("BeforeTool")).event, Event::Begin { action: "make".into(), command: "make".into(), dir: "/w/sub".into(), background: false });
+        assert_eq!(read(Agent::Gemini, gemini("AfterTool")).event, Event::End { action: "make".into() });
+        assert_eq!(read(Agent::Gemini, gemini("AfterAgent")).event, Event::Stop { background: false });
+        assert!(parse(Agent::Cursor, r#"{"hook_event_name": "workspaceOpen"}"#).is_err());
+        assert_eq!(answer(Agent::Cursor, "postToolUse", Some("hi".into())).as_deref(), Some(r#"{"additional_context":"hi"}"#));
+        assert_eq!(answer(Agent::Copilot, "PostToolUse", Some("hi".into())).as_deref(), Some(r#"{"additionalContext":"hi"}"#));
+    }
+
+    #[test]
+    fn setup_keeps_other_hooks_in_every_shape() {
+        let cursor = |old: &str, install| rewrite(old, |f| edit_cursor(f, "/a b/dsk", install)).unwrap();
+        let before = "{\n  \"hooks\": {\n    \"stop\": [\n      {\n        \"command\": \"mine\"\n      }\n    ],\n    \"sessionEnd\": []\n  },\n  \"version\": 1\n}";
+        let once = cursor(before, true);
+        assert!(once.contains("mine") && once.contains("postToolUseFailure"));
+        assert_eq!((cursor(&once, true), cursor(&once, false).as_str()), (once.clone(), before));
+        assert!(cursor("{}", true).contains("\"version\": 1"));
+
+        let object = |v: Value| v.as_object().unwrap().clone();
+        let mine = json!([{"hooks": [{"command": "mine"}]}]);
+        let settings = object(json!({"model": "m", "hooks": {"PostToolUse": mine, "hooksDisabled": false}}));
+        let mut alone = settings.clone();
+        edit_droid(&mut alone, None, "dsk", true).unwrap();
+        assert_eq!(alone["hooks"]["PostToolUse"].as_array().map(Vec::len), Some(2));
+        // Ours in hooks.json would hide the user's in settings.json.
+        assert!(edit_droid(&mut settings.clone(), Some(&mut Map::new()), "dsk", true).is_err());
+        // With the user's moved there, ours move too.
+        let mut hooks = object(json!({"PostToolUse": mine}));
+        edit_droid(&mut alone, Some(&mut hooks), "dsk", true).unwrap();
+        assert_eq!((&alone, hooks["PostToolUse"].as_array().map(Vec::len)), (&settings, Some(2)));
+        edit_droid(&mut alone, Some(&mut hooks), "dsk", false).unwrap();
+        assert_eq!((alone, Value::Object(hooks)), (settings, json!({"PostToolUse": mine})));
+    }
+
+    #[test]
+    fn a_repeated_command_counts_again() {
+        use crate::ledger::{Ledger, Who};
+        let who = Who { session: "s".into(), agent: "gemini".into(), cwd: "w".into(), parent: None, project: Some("w".into()), scratch: None };
+        let mut ledger = Ledger::default();
+        let runs = |l: &Ledger, now| l.get("s").unwrap().running(now);
+        ledger.begin(&who, "make", vec![], false, 100);
+        ledger.end("s", "make", |_| None, 101);
+        assert!(!runs(&ledger, 101));
+        ledger.begin(&who, "make", vec![], false, 102);
+        assert!(runs(&ledger, 102));
+        ledger.end("s", "make", |_| None, 103);
+        // An end that overtook its start still ends it.
+        ledger.end("s", "other", |_| None, 104);
+        ledger.begin(&who, "other", vec![], false, 104);
+        assert!(!runs(&ledger, 104));
     }
 
     #[test]

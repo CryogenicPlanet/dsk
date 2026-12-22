@@ -11,6 +11,7 @@ mod history;
 mod hook;
 mod index;
 mod ledger;
+mod pick;
 mod proto;
 mod render;
 mod scan;
@@ -127,8 +128,8 @@ enum Command {
     #[command(after_long_help = help::SETUP)]
     Setup {
         /// Only these agents; leave out to be asked
-        #[arg(value_enum)]
-        agents: Vec<hook::Agent>,
+        #[arg(value_enum, hide_possible_values = true)]
+        agents: Vec<setup::Harness>,
         /// Take the hooks and the skill out again
         #[arg(long)]
         remove: bool,
@@ -136,7 +137,7 @@ enum Command {
     /// Called by agent hooks
     #[command(hide = true)]
     Hook {
-        #[arg(value_enum)]
+        #[arg(value_parser = hook::Agent::from_id)]
         agent: hook::Agent,
     },
     /// Where every byte of the disk is, including what no file scan can see

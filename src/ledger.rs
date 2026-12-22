@@ -81,6 +81,8 @@ struct Action {
     project: Option<String>,
     ended: Option<i64>,
     targets: Vec<Target>,
+    /// Its end was reported, but not its start yet.
+    early: bool,
 }
 
 impl Action {
@@ -390,7 +392,12 @@ impl Ledger {
         // Its end can overtake its start when the disk is being read.
         if let Some(s) = self.sessions.get_mut(&who.session) {
             s.left_running |= background;
-            s.actions.entry(action.into()).or_insert(Action { since: now, project: who.project.clone(), ended: None, targets });
+            let new = Action { since: now, project: who.project.clone(), ended: None, targets, early: false };
+            match s.actions.get_mut(action).filter(|a| a.early || a.ended.is_none()) {
+                Some(there) => there.early = false,
+                // Agents that don't number their commands reuse the id when one runs again.
+                None => drop(s.actions.insert(action.into(), new)),
+            }
         }
     }
 
@@ -400,7 +407,7 @@ impl Ledger {
         let s = self.sessions.get_mut(session)?;
         s.seen = now;
         if !action.is_empty() {
-            let unknown = Action { since: now, project: None, ended: None, targets: Vec::new() };
+            let unknown = Action { since: now, project: None, ended: None, targets: Vec::new(), early: true };
             s.actions.entry(action.into()).or_insert(unknown).ended = Some(now);
         }
         s.actions.retain(|_, a| a.ran_lately(now));

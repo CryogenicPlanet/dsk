@@ -16,11 +16,20 @@ fn color(code: &str, text: &str) -> String {
     let on = *ON.get_or_init(|| std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none());
     if on { format!("\x1b[{code}m{text}\x1b[0m") } else { text.into() }
 }
-fn dim(t: &str) -> String {
+pub fn dim(t: &str) -> String {
     color("2", t)
 }
-fn bold(t: &str) -> String {
+pub fn bold(t: &str) -> String {
     color("1", t)
+}
+pub fn accent(t: &str) -> String {
+    color("36", t)
+}
+pub fn good(t: &str) -> String {
+    color("32", t)
+}
+pub fn bad(t: &str) -> String {
+    color("31", t)
 }
 
 /// Decimal units, matching Finder and Disk Utility.

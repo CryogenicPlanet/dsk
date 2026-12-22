@@ -100,6 +100,7 @@ fn session_of(agent: Agent, path: &Path) -> Option<String> {
         // Its file names can hold an id of their own.
         Agent::Pi => return first_line(path)?.get("id")?.as_str().map(Into::into),
         Agent::Antigravity => below("brain"),
+        _ => return None,
     }
     .map(Into::into)
 }
@@ -324,6 +325,7 @@ impl Reader<'_> {
                     }
                 }
             }
+            _ => return None,
         }
         Some(())
     }

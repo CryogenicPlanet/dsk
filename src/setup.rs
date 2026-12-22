@@ -2,7 +2,8 @@
 
 use crate::error::{Context, Error, Result};
 use crate::hook::Agent;
-use crate::render::nice;
+use crate::pick::{Item, pick};
+use crate::render::{bad, bold, dim, good, nice};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::io::{ErrorKind, IsTerminal, Write};
@@ -10,6 +11,93 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const PI_EXTENSION: &str = include_str!("pi-extension.ts");
+const OPENCODE_PLUGIN: &str = include_str!("opencode-plugin.ts");
+/// Something `dsk setup` can set up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Harness {
+    /// Gets hooks and the skill.
+    Tracked(Agent),
+    /// Gets the skill only: its id, its name, the folder that shows it is
+    /// installed, and where it reads skills. Folders are below the home folder,
+    /// as listed in `src/agents/definitions.ts` of github.com/vercel-labs/skills.
+    Taught([&'static str; 4]),
+}
+
+const HARNESSES: &[Harness] = &[
+    Harness::Tracked(Agent::Claude),
+    Harness::Tracked(Agent::Codex),
+    Harness::Tracked(Agent::OpenCode),
+    Harness::Tracked(Agent::Cursor),
+    Harness::Tracked(Agent::Gemini),
+    Harness::Tracked(Agent::Copilot),
+    Harness::Tracked(Agent::Droid),
+    Harness::Tracked(Agent::Antigravity),
+    Harness::Tracked(Agent::Pi),
+    Harness::Taught(["amp", "Amp", ".config/amp", ".config/agents/skills"]),
+    Harness::Taught(["augment", "Augment", ".augment", ".augment/skills"]),
+    Harness::Taught(["cline", "Cline", ".cline", ".cline/skills"]),
+    Harness::Taught(["continue", "Continue", ".continue", ".continue/skills"]),
+    Harness::Taught(["crush", "Crush", ".config/crush", ".config/crush/skills"]),
+    Harness::Taught(["goose", "Goose", ".config/goose", ".config/goose/skills"]),
+    Harness::Taught(["grok", "Grok Build", ".grok", ".grok/skills"]),
+    Harness::Taught(["hermes", "Hermes Agent", ".hermes", ".hermes/skills"]),
+    Harness::Taught(["junie", "Junie", ".junie", ".junie/skills"]),
+    Harness::Taught(["kilo", "Kilo Code", ".kilo", ".kilo/skills"]),
+    Harness::Taught(["kiro", "Kiro", ".kiro", ".kiro/skills"]),
+    Harness::Taught(["openclaw", "OpenClaw", ".openclaw", ".openclaw/skills"]),
+    Harness::Taught(["openhands", "OpenHands", ".openhands", ".openhands/skills"]),
+    Harness::Taught(["qwen", "Qwen Code", ".qwen", ".qwen/skills"]),
+    Harness::Taught(["roo", "Roo Code", ".roo", ".roo/skills"]),
+    Harness::Taught(["trae", "Trae", ".trae", ".trae/skills"]),
+    Harness::Taught(["windsurf", "Windsurf", ".codeium/windsurf", ".codeium/windsurf/skills"]),
+];
+
+impl clap::ValueEnum for Harness {
+    fn value_variants<'a>() -> &'a [Self] {
+        HARNESSES
+    }
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
+        Some(self.id().into())
+    }
+}
+
+impl Harness {
+    pub fn id(self) -> &'static str {
+        match self {
+            Harness::Tracked(agent) => agent.id(),
+            Harness::Taught([id, ..]) => id,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Harness::Tracked(agent) => agent.name(),
+            Harness::Taught([_, name, ..]) => name,
+        }
+    }
+
+    /// Where its configuration is, with the skill file for each. Empty when it
+    /// is not installed.
+    fn places(self, home: &Path) -> Vec<(PathBuf, PathBuf)> {
+        match self {
+            Harness::Tracked(agent) => folders(agent, home).into_iter().map(|f| (f.clone(), f.join("skills").join(SKILL_FILE))).collect(),
+            Harness::Taught([_, _, folder, skills]) => {
+                let place = (below(home, folder), below(home, skills).join(SKILL_FILE));
+                if place.0.is_dir() { vec![place] } else { Vec::new() }
+            }
+        }
+    }
+}
+
+/// A folder in the home folder, or wherever `~/.config` was moved to.
+fn below(home: &Path, folder: &str) -> PathBuf {
+    let config = std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty());
+    match (folder.strip_prefix(".config/"), config) {
+        (Some(rest), Some(config)) => PathBuf::from(config).join(rest),
+        _ => home.join(folder),
+    }
+}
+
 const SKILL: &str = include_str!("skill.md");
 /// In every version of the skill, to tell it from one the user wrote.
 const SKILL_MARK: &str = "<!-- Installed by `dsk setup`";
@@ -61,16 +149,52 @@ const ANTIGRAVITY: Events = &[
     ("PreInvocation", None, 10),
     ("Stop", None, 5),
 ];
+const GEMINI: Events = &[
+    ("SessionStart", None, 5),
+    ("BeforeTool", Some("run_shell_command"), 5),
+    ("AfterTool", Some("run_shell_command"), 10),
+    ("AfterAgent", None, 5),
+];
+/// Droid doesn't report failed commands. The end of the turn ends them.
+const DROID: Events = &[
+    ("SessionStart", None, 5),
+    ("PreToolUse", Some("Execute"), 5),
+    ("PostToolUse", Some("Execute"), 10),
+    ("Stop", None, 5),
+];
+const CURSOR: Events = &[
+    ("sessionStart", None, 5),
+    ("preToolUse", Some("Shell"), 5),
+    ("postToolUse", Some("Shell"), 10),
+    ("postToolUseFailure", Some("Shell"), 10),
+    ("stop", None, 5),
+];
+/// Copilot goes by its own name for a tool in some events, and by Claude Code's
+/// in others.
+const COPILOT: Events = &[
+    ("SessionStart", None, 5),
+    ("PreToolUse", Some("bash|Bash"), 5),
+    ("PostToolUse", Some("bash|Bash"), 10),
+    ("PostToolUseFailure", Some("bash|Bash"), 10),
+    ("Stop", None, 5),
+];
 
 fn handler(exe: &str, agent: Agent, timeout: u32) -> Value {
+    // Gemini counts in milliseconds.
+    let timeout = if agent == Agent::Gemini { timeout * 1000 } else { timeout };
     json!({"type": "command", "command": command(exe, agent), "timeout": timeout})
 }
 
-/// Edits the shape Claude Code and Codex share. Everything else in it stays as
+/// Edits the shape Claude Code, Codex, Gemini and Droid share. Everything else in it stays as
 /// it is, in the same order, and doing it twice changes nothing.
 pub fn edit_shared(file: &mut Map<String, Value>, exe: &str, agent: Agent, install: bool) -> Result<()> {
     let bad = || Error::Usage(format!("the hooks for {} have an unexpected shape, so nothing was changed", agent.id()));
-    let events = if agent == Agent::Codex { CODEX } else { CLAUDE };
+    let events = match agent {
+        Agent::Codex => CODEX,
+        Agent::Gemini => GEMINI,
+        Agent::Droid => DROID,
+        _ => CLAUDE,
+    };
     let is_ours = |h: &Value| is_ours(h, agent);
     let group = |matcher: &Option<&str>, timeout: u32| {
         let mut group = Map::new();
@@ -90,7 +214,8 @@ pub fn edit_shared(file: &mut Map<String, Value>, exe: &str, agent: Agent, insta
         return Ok(());
     }
     let hooks = file.entry("hooks").or_insert_with(|| json!({})).as_object_mut().ok_or_else(bad)?;
-    for groups in hooks.values_mut() {
+    // Droid keeps a switch among them.
+    for groups in hooks.values_mut().filter(|g| !g.is_boolean()) {
         groups.as_array_mut().ok_or_else(bad)?.retain_mut(|group| match group.get_mut("hooks").and_then(Value::as_array_mut) {
             Some(list) if list.iter().any(is_ours) => {
                 list.retain(|h| !is_ours(h));
@@ -139,6 +264,82 @@ pub fn edit_antigravity(file: &mut Map<String, Value>, exe: &str, install: bool)
         })
         .collect();
     file.insert(NAME.into(), Value::Object(events));
+    Ok(())
+}
+
+/// Edits Cursor's shape, where each event lists its commands directly.
+pub fn edit_cursor(file: &mut Map<String, Value>, exe: &str, install: bool) -> Result<()> {
+    let bad = || Error::Usage("the hooks for cursor have an unexpected shape, so nothing was changed".into());
+    let entry = |matcher: &Option<&str>, timeout: u32| match matcher {
+        Some(matcher) => json!({"command": command(exe, Agent::Cursor), "matcher": matcher, "timeout": timeout}),
+        None => json!({"command": command(exe, Agent::Cursor), "timeout": timeout}),
+    };
+    if !install && !file.contains_key("hooks") {
+        return Ok(());
+    }
+    let hooks = file.entry("hooks").or_insert_with(|| json!({})).as_object_mut().ok_or_else(bad)?;
+    for (event, matcher, timeout) in CURSOR {
+        let list = match hooks.get_mut(*event) {
+            Some(list) => list.as_array_mut().ok_or_else(bad)?,
+            None if install => hooks.entry(*event).or_insert_with(|| json!([])).as_array_mut().ok_or_else(bad)?,
+            None => continue,
+        };
+        let new = entry(matcher, *timeout);
+        if install && list.iter().filter(|h| is_ours(h, Agent::Cursor)).eq([&new]) {
+            continue;
+        }
+        let before = list.len();
+        list.retain(|h| !is_ours(h, Agent::Cursor));
+        let took = list.len() < before;
+        if install {
+            list.push(new);
+        } else if took && list.is_empty() {
+            hooks.shift_remove(*event);
+        }
+    }
+    if hooks.is_empty() && !install {
+        file.shift_remove("hooks");
+    }
+    if install {
+        file.entry("version").or_insert_with(|| 1.into());
+    }
+    Ok(())
+}
+
+/// Copilot reads every file in a folder, so ours is one of its own.
+fn copilot_file(exe: &str) -> Result<String> {
+    let entry = |matcher: &Option<&str>, timeout: u32| {
+        let mut entry = handler(exe, Agent::Copilot, timeout);
+        if let (Some(entry), Some(matcher)) = (entry.as_object_mut(), matcher) {
+            entry.insert("matcher".into(), (*matcher).into());
+        }
+        json!([entry])
+    };
+    let hooks: Map<String, Value> = COPILOT.iter().map(|(event, matcher, timeout)| ((*event).to_string(), entry(matcher, *timeout))).collect();
+    Ok(serde_json::to_string_pretty(&json!({"version": 1, "hooks": hooks}))? + "\n")
+}
+
+/// Whether every hook in a file is ours, as in the one above.
+fn is_copilot_file(text: &str) -> bool {
+    let file: Value = serde_json::from_str(text).unwrap_or_default();
+    let mut hooks = file.get("hooks").and_then(Value::as_object).into_iter().flatten().filter_map(|(_, l)| l.as_array()).flatten().peekable();
+    hooks.peek().is_some() && hooks.all(|h| is_ours(h, Agent::Copilot))
+}
+
+/// Droid's hooks are in `settings.json`, or in a `hooks.json` without the outer
+/// key. An event in the second hides the same one in the first.
+pub fn edit_droid(settings: &mut Map<String, Value>, hooks: Option<&mut Map<String, Value>>, exe: &str, install: bool) -> Result<()> {
+    let Some(hooks) = hooks else { return edit_shared(settings, exe, Agent::Droid, install) };
+    edit_shared(settings, exe, Agent::Droid, false)?;
+    let hidden = |event: &&str| !hooks.contains_key(*event) && settings.get("hooks").and_then(|h| h.get(*event)).is_some_and(|l| l.as_array().is_some_and(|l| !l.is_empty()));
+    if let Some(event) = DROID.iter().map(|(event, ..)| *event).find(hidden).filter(|_| install) {
+        return Err(Error::Usage(format!("your {event} hooks in settings.json would stop working if hooks.json had any; move them there first, with /hooks in droid")));
+    }
+    let mut outer = Map::from_iter([("hooks".to_string(), Value::Object(std::mem::take(hooks)))]);
+    edit_shared(&mut outer, exe, Agent::Droid, install)?;
+    if let Some(Value::Object(inner)) = outer.remove("hooks") {
+        *hooks = inner;
+    }
     Ok(())
 }
 
@@ -225,6 +426,12 @@ fn folders(agent: Agent, home: &Path) -> Vec<PathBuf> {
         Agent::Claude => from("CLAUDE_CONFIG_DIR", ".claude"),
         Agent::Codex => from("CODEX_HOME", ".codex"),
         Agent::Pi => from("PI_CODING_AGENT_DIR", ".pi/agent"),
+        Agent::OpenCode => vec![below(home, ".config/opencode")],
+        Agent::Cursor => vec![home.join(".cursor")],
+        Agent::Copilot => from("COPILOT_HOME", ".copilot"),
+        Agent::Droid => vec![home.join(".factory")],
+        // Antigravity uses the same folder, but not this file.
+        Agent::Gemini => vec![home.join(".gemini")].into_iter().filter(|f| f.join("settings.json").exists()).collect(),
         // T3 Code runs Antigravity with a configuration folder per account.
         Agent::Antigravity => {
             let accounts = std::fs::read_dir(home.join(".t3/userdata/providers/antigravity")).into_iter().flatten().flatten();
@@ -237,9 +444,11 @@ fn folders(agent: Agent, home: &Path) -> Vec<PathBuf> {
 /// The file in an agent's configuration that holds our hooks.
 fn hooks_file(agent: Agent) -> &'static str {
     match agent {
-        Agent::Claude => "settings.json",
-        Agent::Codex | Agent::Antigravity => "hooks.json",
+        Agent::Claude | Agent::Gemini | Agent::Droid => "settings.json",
+        Agent::Codex | Agent::Antigravity | Agent::Cursor => "hooks.json",
         Agent::Pi => "extensions/dsk.ts",
+        Agent::OpenCode => "plugins/dsk.ts",
+        Agent::Copilot => "hooks/dsk.json",
     }
 }
 
@@ -268,6 +477,20 @@ pub fn edit_skill(path: &Path, install: bool) -> Result<bool> {
     Ok(changed)
 }
 
+/// Droid with both of its files.
+fn edit_both(settings: &Path, old: Option<&str>, hooks: &Path, exe: &str, install: bool) -> Result<bool> {
+    let hooks = &hooks.canonicalize().context(hooks.display().to_string())?;
+    let old_hooks = read(hooks)?;
+    let mut new_settings = String::new();
+    let new_hooks = rewrite(old_hooks.as_deref().unwrap_or_default(), |inner| {
+        new_settings = rewrite(old.unwrap_or_default(), |outer| edit_droid(outer, Some(inner), exe, install))?;
+        Ok(())
+    })?;
+    // First where they take effect, so that a failure leaves too many, not none.
+    let hooks_changed = replace(hooks, old_hooks.as_deref(), &new_hooks)?;
+    Ok(old.is_some() && replace(settings, old, &new_settings)? || hooks_changed)
+}
+
 fn edit(agent: Agent, path: &Path, exe: &str, install: bool) -> Result<bool> {
     // Follow a link, so a file kept in a dotfiles folder stays there.
     if path.is_symlink() && !path.exists() {
@@ -275,21 +498,35 @@ fn edit(agent: Agent, path: &Path, exe: &str, install: bool) -> Result<bool> {
     }
     let path = &path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let old = read(path)?;
-    if agent == Agent::Pi {
-        let new = PI_EXTENSION.replace("\"__DSK__\"", &serde_json::to_string(exe)?);
-        return own_file(path, old.as_deref(), &new, install, |old| old.lines().next() == PI_EXTENSION.lines().next());
+    if let Some(code) = match agent {
+        Agent::Pi => Some(PI_EXTENSION),
+        Agent::OpenCode => Some(OPENCODE_PLUGIN),
+        _ => None,
+    } {
+        let new = code.replace("\"__DSK__\"", &serde_json::to_string(exe)?);
+        return own_file(path, old.as_deref(), &new, install, |old| old.lines().next() == code.lines().next());
+    }
+    if agent == Agent::Copilot {
+        return own_file(path, old.as_deref(), &copilot_file(exe)?, install, is_copilot_file);
+    }
+    if agent == Agent::Droid
+        && let Some(hooks) = ["hooks.json", "hooks/hooks.json"].iter().map(|f| path.with_file_name(f)).find(|f| f.exists())
+    {
+        return edit_both(path, old.as_deref(), &hooks, exe, install);
     }
     if old.is_none() && !install {
         return Ok(false);
     }
     let new = rewrite(old.as_deref().unwrap_or("{}"), |file| match agent {
         Agent::Antigravity => edit_antigravity(file, exe, install),
+        Agent::Cursor => edit_cursor(file, exe, install),
+        Agent::Droid => edit_droid(file, None, exe, install),
         _ => edit_shared(file, exe, agent, install),
     })?;
     replace(path, old.as_deref(), &new)
 }
 
-const SKILL_FILE: &str = "skills/dsk/SKILL.md";
+const SKILL_FILE: &str = "dsk/SKILL.md";
 
 const ALIAS: &str = "alias du='dsk --compatibility'";
 const ALIAS_MARK: &str = " # added by `dsk setup`";
@@ -327,20 +564,19 @@ fn offer_alias(home: &Path) -> Result<()> {
         return Ok(());
     }
     let shown = nice(&path.to_string_lossy());
-    println!("\ndsk can answer `du` too, with the same options and numbers. This adds a line to {shown}:\n  {ALIAS}");
-    if let Some(last) = last {
-        println!("It takes over from this one, which stays in the file:\n  {last}");
-    }
-    print!("Add it? [Y/n] ");
-    std::io::stdout().flush().context("asking")?;
-    let mut answer = String::new();
-    let read = std::io::stdin().read_line(&mut answer).context("reading your answer")?;
-    if read == 0 || !matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes") {
-        println!("Left {shown} as it was.");
+    println!("\n{}", bold("Have dsk answer `du` too?"));
+    println!("{}\n", dim("The same options and numbers, from the index when it can."));
+    let instead = last.map_or_else(String::new, |l| format!(", in place of {}", l.trim_start_matches("alias ")));
+    let items = [
+        Item { label: "Yes".into(), note: format!("adds an alias to {shown}{instead}") },
+        Item { label: "No".into(), note: format!("leaves {shown} as it is") },
+    ];
+    if pick(&items, false)? != Some(vec![0]) {
+        println!("{} Left {shown} as it is", dim("–"));
         return Ok(());
     }
     replace(&path, old.as_deref(), &with_alias(text, true))?;
-    println!("Added. It works in new terminals; `dsk setup --remove` takes it out again.");
+    println!("{} Added to {shown}. Open a new terminal to use it", good("✓"));
     Ok(())
 }
 
@@ -349,99 +585,93 @@ fn remove_alias(home: &Path) -> Result<()> {
     if let Some(old) = read(&path)?
         && replace(&path, Some(&old), &with_alias(&old, false))?
     {
-        println!("{:<12} removed from {}", "du alias", nice(&path.to_string_lossy()));
+        println!("{} {:<14} removed  {}", good("✓"), "du alias", dim(&nice(&path.to_string_lossy())));
     }
     Ok(())
 }
 
-/// Reads an answer such as "1 3" or "1,3" for a list of `count` items. Nothing
-/// means all of them, and `None` means it makes no sense.
-pub fn picked(answer: &str, count: usize) -> Option<Vec<usize>> {
-    let words: Vec<&str> = answer.split([' ', ',', '\t']).map(str::trim).filter(|w| !w.is_empty()).collect();
-    if words.is_empty() {
-        return Some((0..count).collect());
-    }
-    let mut all = words.into_iter().map(|w| w.parse::<usize>().ok().filter(|n| (1..=count).contains(n)).map(|n| n - 1)).collect::<Option<Vec<_>>>()?;
-    all.sort_unstable();
-    all.dedup();
-    Some(all)
-}
-
 /// Asks which of the agents on this Mac to set up. `None` when the user would
 /// rather not.
-fn ask_which(home: &Path) -> Result<Option<Vec<Agent>>> {
-    let here: Vec<(Agent, Vec<PathBuf>)> = Agent::ALL.into_iter().map(|a| (a, folders(a, home))).filter(|(_, f)| !f.is_empty()).collect();
+fn ask_which(home: &Path) -> Result<Option<Vec<Harness>>> {
+    let here: Vec<(Harness, Vec<(PathBuf, PathBuf)>)> = HARNESSES.iter().map(|h| (*h, h.places(home))).filter(|(_, p)| !p.is_empty()).collect();
     if here.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    println!("dsk can note how much space each agent adds (hooks), and teach it to use dsk (a skill).\n");
-    for (i, (agent, folders)) in here.iter().enumerate() {
-        let done = folders.iter().all(|f| read(&f.join(SKILL_FILE)).ok().flatten().is_some_and(|s| s.contains(SKILL_MARK)));
-        println!("  {}  {}{}", i + 1, agent.name(), if done { "  (already set up)" } else { "" });
+    println!("{}", bold("Set up dsk for your agents"));
+    println!("{}\n", dim("Hooks note how much space each one adds, and a skill teaches it to use dsk."));
+    let has_skill = |(_, skill): &(PathBuf, PathBuf)| read(skill).ok().flatten().is_some_and(|s| s.contains(SKILL_MARK));
+    let note = |harness: &Harness, places: &[(PathBuf, PathBuf)]| {
+        let only = matches!(harness, Harness::Taught(_)).then_some("skill only");
+        let done = places.iter().all(has_skill).then_some("already set up");
+        only.into_iter().chain(done).collect::<Vec<_>>().join(", ")
+    };
+    let items: Vec<Item> = here.iter().map(|(h, places)| Item { label: h.name().into(), note: note(h, places) }).collect();
+    let picked = pick(&items, true)?;
+    if picked.is_none() {
+        println!("{} Nothing was changed", dim("–"));
     }
-    println!();
-    loop {
-        print!("Set up which? Enter for all, numbers such as 1 3, or q to cancel: ");
-        std::io::stdout().flush().context("asking")?;
-        let mut answer = String::new();
-        let read = std::io::stdin().read_line(&mut answer).context("reading your answer")?;
-        if read == 0 || matches!(answer.trim(), "q" | "Q") {
-            println!("Nothing was changed.");
-            return Ok(None);
-        }
-        if let Some(picked) = picked(answer.trim(), here.len()) {
-            println!();
-            return Ok(Some(picked.into_iter().map(|i| here[i].0).collect()));
-        }
+    Ok(picked.map(|p| p.into_iter().map(|i| here[i].0).collect()))
+}
+
+/// What happened to the hooks, for agents that have them, and the skill.
+pub fn outcome(hooks: Option<bool>, skill: bool, install: bool) -> String {
+    let done = |changed| match (changed, install) {
+        (true, true) => "added",
+        (true, false) => "removed",
+        (false, true) => "up to date",
+        (false, false) => "not there",
+    };
+    match hooks {
+        None => format!("skill {}", done(skill)),
+        Some(hooks) if hooks == skill => format!("hooks and skill {}", done(hooks)),
+        Some(hooks) => format!("hooks {}, skill {}", done(hooks), done(skill)),
     }
 }
 
 /// Installs or removes the hooks and the skill, for the agents asked for or all
 /// that are set up on this Mac. One agent's trouble does not stop the others.
-pub fn run(only: &[Agent], install: bool) -> Result<()> {
+pub fn run(only: &[Harness], install: bool) -> Result<()> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let exe = std::env::current_exe().context("finding the dsk binary")?.to_string_lossy().into_owned();
     // Agents and scripts can't answer, so for them it is all or those named.
     let asks = install && only.is_empty() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let answer = if asks { ask_which(&home)? } else { Some(only.to_vec()) };
-    let Some(only) = answer.as_deref() else { return Ok(()) };
-    let mut failed = None;
-    let mut found = false;
-    for agent in Agent::ALL.into_iter().filter(|a| only.is_empty() || only.contains(a)) {
-        let folders = folders(agent, &home);
-        if folders.is_empty() && only.contains(&agent) {
-            println!("{:<12} not set up on this Mac", agent.id());
+    let all = if only.is_empty() { HARNESSES } else { only };
+    let Some(wanted) = (if asks { ask_which(&home)? } else { Some(all.to_vec()) }) else { return Ok(()) };
+    let mut failed = false;
+    for harness in &wanted {
+        let places = harness.places(&home);
+        if places.is_empty() && only.contains(harness) {
+            println!("{} {:<14} not on this Mac", dim("–"), harness.name());
         }
-        for folder in folders {
-            found = true;
-            let hooks = folder.join(hooks_file(agent));
-            let skill = folder.join(SKILL_FILE);
-            for (what, path, result) in [("hooks", &hooks, edit(agent, &hooks, &exe, install)), ("skill", &skill, edit_skill(&skill, install))] {
-                let done = match (&result, install) {
-                    (Ok(true), true) => "added to",
-                    (Ok(true), false) => "removed from",
-                    (Ok(false), true) => "already up to date in",
-                    (Ok(false), false) => "nothing to remove from",
-                    (Err(e), _) => {
-                        println!("{:<12} {what}: {e}", agent.id());
-                        failed = Some(Error::Usage("not everything was changed".into()));
-                        continue;
-                    }
-                };
-                println!("{:<12} {what} {done} {}", agent.id(), nice(&path.to_string_lossy()));
-                if what == "hooks" && agent == Agent::Codex && install && matches!(result, Ok(true)) {
-                    println!("{:<12} Codex skips new hooks until you approve them: open codex and run /hooks", "");
+        for (folder, skill) in places {
+            let hooks = match harness {
+                Harness::Tracked(agent) => edit(*agent, &folder.join(hooks_file(*agent)), &exe, install).map(Some),
+                Harness::Taught(_) => Ok(None),
+            };
+            let skill = edit_skill(&skill, install);
+            let approve = *harness == Harness::Tracked(Agent::Codex) && install && matches!(hooks, Ok(Some(true)));
+            let place = dim(&nice(&folder.to_string_lossy()));
+            match (hooks, skill) {
+                (Ok(hooks), Ok(skill)) => println!("{} {:<14} {}  {place}", good("✓"), harness.name(), outcome(hooks, skill, install)),
+                (hooks, skill) => {
+                    failed = true;
+                    println!("{} {:<14} not everything was changed  {place}", bad("✗"), harness.name());
+                    let errors = [("hooks", hooks.err()), ("skill", skill.err())];
+                    errors.into_iter().filter_map(|(what, e)| Some((what, e?))).for_each(|(what, e)| println!("  {:<14} {what}: {e}", ""));
                 }
+            }
+            if approve {
+                println!("  {:<14} Codex skips new hooks until you approve them: open codex and run /hooks", "");
             }
         }
     }
-    if !found && only.is_empty() {
-        println!("found none of the agents dsk knows: Claude Code, Codex, Antigravity, Pi");
+    if only.is_empty() && HARNESSES.iter().all(|h| h.places(&home).is_empty()) {
+        println!("Found none of the agents dsk knows. `dsk setup --help` lists them.");
     }
     if asks {
         offer_alias(&home)?;
     } else if !install && only.is_empty() {
         remove_alias(&home)?;
     }
-    failed.map_or(Ok(()), Err)
+    if failed { Err(Error::Usage("not everything was changed".into())) } else { Ok(()) }
 }

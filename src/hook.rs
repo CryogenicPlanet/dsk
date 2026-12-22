@@ -15,43 +15,63 @@ use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+/// The agents whose sessions dsk can follow. `dsk blame` reads the chat logs of
+/// the first four.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Agent {
     Claude,
     Codex,
     Antigravity,
     Pi,
+    OpenCode,
+    Cursor,
+    Gemini,
+    Copilot,
+    Droid,
 }
 
 impl Agent {
-    pub const ALL: [Agent; 4] = [Agent::Claude, Agent::Codex, Agent::Antigravity, Agent::Pi];
+    pub const ALL: [Agent; 9] = [
+        Agent::Claude,
+        Agent::Codex,
+        Agent::Antigravity,
+        Agent::Pi,
+        Agent::OpenCode,
+        Agent::Cursor,
+        Agent::Gemini,
+        Agent::Copilot,
+        Agent::Droid,
+    ];
+
+    /// Its id, its name, and what a command that starts it contains.
+    fn names(self) -> [&'static str; 3] {
+        match self {
+            Agent::Claude => ["claude", "Claude Code", "claude "],
+            Agent::Codex => ["codex", "Codex", "codex "],
+            Agent::Antigravity => ["antigravity", "Antigravity", "agy "],
+            Agent::Pi => ["pi", "Pi", "pi "],
+            Agent::OpenCode => ["opencode", "OpenCode", "opencode "],
+            Agent::Cursor => ["cursor", "Cursor", "cursor-agent "],
+            Agent::Gemini => ["gemini", "Gemini CLI", "gemini "],
+            Agent::Copilot => ["copilot", "GitHub Copilot", "copilot "],
+            Agent::Droid => ["droid", "Droid", "droid "],
+        }
+    }
 
     pub fn id(self) -> &'static str {
-        match self {
-            Agent::Claude => "claude",
-            Agent::Codex => "codex",
-            Agent::Antigravity => "antigravity",
-            Agent::Pi => "pi",
-        }
+        self.names()[0]
     }
 
     pub fn name(self) -> &'static str {
-        match self {
-            Agent::Claude => "Claude Code",
-            Agent::Codex => "Codex",
-            Agent::Antigravity => "Antigravity",
-            Agent::Pi => "Pi",
-        }
+        self.names()[1]
     }
 
-    /// What a command that starts this agent contains.
     pub fn program(self) -> &'static str {
-        match self {
-            Agent::Claude => "claude ",
-            Agent::Codex => "codex ",
-            Agent::Antigravity => "agy ",
-            Agent::Pi => "pi ",
-        }
+        self.names()[2]
+    }
+
+    pub fn from_id(id: &str) -> std::result::Result<Agent, String> {
+        Agent::ALL.into_iter().find(|a| a.id() == id).ok_or_else(|| format!("dsk has no hooks for {id}"))
     }
 
     /// The variables that name the session inside an agent's own commands.
@@ -60,7 +80,9 @@ impl Agent {
             Agent::Antigravity => &["ANTIGRAVITY_ROOT_CONVERSATION_ID", "ANTIGRAVITY_CONVERSATION_ID"],
             Agent::Codex => &["CODEX_THREAD_ID"],
             Agent::Claude => &["CLAUDE_CODE_SESSION_ID"],
-            Agent::Pi => &[],
+            Agent::OpenCode => &["OPENCODE_SESSION_ID"],
+            Agent::Copilot => &["COPILOT_AGENT_SESSION_ID"],
+            _ => &[],
         }
     }
 }
@@ -82,11 +104,17 @@ pub fn current_session() -> Result<String> {
     }
 }
 
-/// What Claude Code and Codex send, and our Pi extension imitates. Fields that
-/// do not matter here are ignored on purpose: new versions add more.
+/// What Claude Code sends, most others have copied, and our plugins imitate.
+/// Fields that do not matter here are ignored on purpose: new versions add more.
 #[derive(Deserialize)]
 struct ClaudeInput {
+    #[serde(default)]
     session_id: String,
+    /// What Cursor calls it, in most events.
+    #[serde(default)]
+    conversation_id: String,
+    #[serde(default)]
+    workspace_roots: Vec<PathBuf>,
     hook_event_name: String,
     #[serde(default)]
     cwd: PathBuf,
@@ -148,19 +176,29 @@ pub fn parse(agent: Agent, text: &str) -> Result<Call> {
     let string = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
     if agent != Agent::Antigravity {
         let i: ClaudeInput = serde_json::from_str(text)?;
+        let session = if i.session_id.is_empty() { i.conversation_id } else { i.session_id };
+        if session.is_empty() {
+            return Err(Error::Usage("the hook input names no session".into()));
+        }
+        let cwd = if i.cwd.as_os_str().is_empty() { i.workspace_roots.into_iter().next().unwrap_or_default() } else { i.cwd };
+        let command = string(&i.tool_input, "command");
+        // Gemini, Copilot and Droid don't number their commands. The same one
+        // twice at once then counts as one.
+        let action = if i.tool_use_id.is_empty() { command.clone() } else { i.tool_use_id };
         let event = match i.hook_event_name.as_str() {
-            "SessionStart" => Event::Start,
-            "PreToolUse" => {
-                let command = string(&i.tool_input, "command");
-                let asked = i.tool_input.get("run_in_background").and_then(Value::as_bool).unwrap_or(false);
+            "SessionStart" | "sessionStart" => Event::Start,
+            "PreToolUse" | "preToolUse" | "BeforeTool" => {
+                // Where Cursor and Gemini say a command runs, if not in the project.
+                let dir = ["working_directory", "dir_path"].iter().find_map(|k| i.tool_input.get(k)?.as_str()).map_or_else(|| cwd.clone(), |d| cwd.join(d));
+                let asked = ["run_in_background", "is_background"].iter().any(|k| i.tool_input.get(k).and_then(Value::as_bool).unwrap_or(false));
                 let background = asked || leaves_something_running(&command);
-                Event::Begin { action: i.tool_use_id, command, dir: i.cwd.clone(), background }
+                Event::Begin { action, command, dir, background }
             }
-            "PostToolUse" | "PostToolUseFailure" => Event::End { action: i.tool_use_id },
-            "Stop" | "Interrupt" => Event::Stop { background: !i.background_tasks.is_empty() },
+            "PostToolUse" | "PostToolUseFailure" | "postToolUse" | "postToolUseFailure" | "AfterTool" => Event::End { action },
+            "Stop" | "stop" | "AfterAgent" | "Interrupt" => Event::Stop { background: !i.background_tasks.is_empty() },
             _ => Event::Other,
         };
-        return Ok(Call { session: i.session_id, cwd: i.cwd, scratch: i.scratchpad_dir, event, name: i.hook_event_name });
+        return Ok(Call { session, cwd, scratch: i.scratchpad_dir, event, name: i.hook_event_name });
     }
     let i: AntigravityInput = serde_json::from_str(text)?;
     let is_subagent = i.root_conversation_id.as_ref().is_some_and(|root| !root.is_empty() && *root != i.conversation_id);
@@ -188,13 +226,15 @@ pub fn parse(agent: Agent, text: &str) -> Result<Call> {
 /// Wraps text for the agent to read, in the form that agent expects.
 pub fn answer(agent: Agent, name: &str, text: Option<String>) -> Option<String> {
     match (agent, text) {
-        (Agent::Claude | Agent::Codex, text) => {
+        (Agent::Claude | Agent::Codex | Agent::Gemini | Agent::Droid, text) => {
             text.map(|t| json!({"hookSpecificOutput": {"hookEventName": name, "additionalContext": t}}).to_string())
         }
         (Agent::Antigravity, Some(t)) => Some(json!({"injectSteps": [{"systemMessage": {"systemMessage": t}}]}).to_string()),
         // It wants an object every time. An empty one means no opinion.
         (Agent::Antigravity, None) => Some("{}".into()),
-        (Agent::Pi, text) => text,
+        (Agent::Cursor, text) => text.map(|t| json!({"additional_context": t}).to_string()),
+        (Agent::Copilot, text) => text.map(|t| json!({"additionalContext": t}).to_string()),
+        (Agent::Pi | Agent::OpenCode, text) => text,
     }
 }
 

@@ -7,8 +7,8 @@
 - **Fast.** `du` reads every file each time you ask. `dsk` reads your disk once, then keeps up with changes.
 - **Right about copies.** On APFS, copies can share space. `dsk` counts shared space once, and tells you what you'd
   really get back by deleting a folder.
-- **Knows which agent did it.** Claude Code, Codex, Antigravity, and Pi each hear how much space their session added,
-  so they can clean up after themselves.
+- **Knows which agent did it.** Claude Code, Codex, OpenCode, Cursor, and [others](#supported-agents) hear how much
+  space their session added, so they can clean up after themselves.
 
 ```console
 $ dsk ~/code
@@ -119,8 +119,17 @@ dsk session <id>          # where that space is
 dsk blame ~/code          # which sessions made the files here, even before you ran dsk setup
 ```
 
-`dsk blame` compares when each file appeared with the commands in your agents' chat logs. It only reads the logs, and
-nothing leaves your Mac.
+`dsk blame` compares when each file appeared with the commands in the chat logs of Claude Code, Codex, Antigravity, and
+Pi. It only reads the logs, and nothing leaves your Mac.
+
+### Supported agents
+
+| `dsk setup` adds      | For                                                                                               |
+| --------------------- | ------------------------------------------------------------------------------------------------- |
+| Hooks and the skill   | Claude Code, Codex, OpenCode, Cursor, Gemini CLI, GitHub Copilot CLI, Droid, Antigravity, Pi       |
+| The skill only        | Amp, Augment, Cline, Continue, Crush, Goose, Grok Build, Hermes Agent, Junie, Kilo Code, Kiro, OpenClaw, OpenHands, Qwen Code, Roo Code, Trae, Windsurf |
+
+Agents with hooks get the notes, and show up in `dsk agents`. The rest learn to use `dsk`, but aren't tracked.
 
 <details>
 <summary>Choosing when agents get a note</summary>
