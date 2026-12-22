@@ -133,8 +133,18 @@ fn write(index: &Index, journal: JournalId, out: &mut impl Write) -> std::io::Re
         w.pods(path)?;
         w.pods(&[*at, *bytes])?;
     }
-    w.pods(&index.history.free.iter().flat_map(|(at, free)| [*at as u64, *free]).collect::<Vec<_>>())?;
-    w.num(END)
+    w.pods(&flat(&index.history.free))?;
+    w.num(END)?;
+    // After the end, where versions of dsk from before swap was kept stop reading.
+    w.pods(&flat(&index.history.swap))
+}
+
+fn flat(samples: &[(i64, u64)]) -> Vec<u64> {
+    samples.iter().flat_map(|(at, bytes)| [*at as u64, *bytes]).collect()
+}
+
+fn samples(flat: &[u64]) -> Vec<(i64, u64)> {
+    flat.chunks_exact(2).map(|c| (c[0] as i64, c[1])).collect()
 }
 
 pub fn load(path: &Path) -> Result<Option<(Index, JournalId)>> {
@@ -195,10 +205,15 @@ fn read(mut input: impl Read) -> std::io::Result<(Index, JournalId)> {
         let [at, bytes] = r.pods::<i64>()?.try_into().map_err(|_| bad())?;
         history.changes.insert((at, path.into()), bytes);
     }
-    history.free = r.pods::<u64>()?.chunks_exact(2).map(|c| (c[0] as i64, c[1])).collect();
+    history.free = samples(&r.pods()?);
     index.history = history;
     if r.num()? != END {
         return Err(bad());
+    }
+    let mut rest = Vec::new();
+    r.0.read_to_end(&mut rest)?;
+    if !rest.is_empty() {
+        index.history.swap = samples(&Reader(&rest[..]).pods()?);
     }
     Ok((index, journal))
 }
@@ -284,7 +299,7 @@ fn read_v2(mut input: impl Read) -> std::io::Result<(Index, JournalId)> {
         let [at, bytes] = r.pods::<i64>()?.try_into().map_err(|_| bad())?;
         history.changes.insert((at, path.into()), bytes);
     }
-    history.free = r.pods::<u64>()?.chunks_exact(2).map(|c| (c[0] as i64, c[1])).collect();
+    history.free = samples(&r.pods()?);
     index.history = history;
     if r.num()? != END {
         return Err(bad());

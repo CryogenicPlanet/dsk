@@ -442,7 +442,7 @@ impl Engine {
             return;
         }
         if let Ok(space) = sys::space(&self.volume_path()) {
-            live.index.history.sample_free(space.free, now);
+            live.index.history.sample(space.free, sys::volume_used(Path::new(sys::SWAP)), now);
         }
     }
 
@@ -1114,7 +1114,8 @@ impl Engine {
         let until = sys::now();
         let history = &live.index.history;
         let asked = until - seconds;
-        let since = history.free.first().map_or(until, |(at, _)| asked.max(*at));
+        let recorded_from = history.free.first().map_or(until, |(at, _)| *at);
+        let since = asked.max(recorded_from);
 
         // Net and gross change of every folder on the way to each change.
         let mut nodes: FxHashMap<&[u8], (i64, u64)> = FxHashMap::default();
@@ -1153,7 +1154,10 @@ impl Engine {
         let free_now = sys::space(&self.volume_path()).ok().map(|s| s.free as i64);
         let free_then = history.free_at(since).map(|(_, free)| free as i64);
         let disk_change = free_then.zip(free_now).map(|(then, now)| then - now);
-        Ok(Grow { path: show(base), net, changes, since, until, disk_change, catching_up })
+        let swap = sys::volume_used(Path::new(sys::SWAP));
+        let swap_change = history.swap_at(since).zip(swap).map(|(then, now)| now as i64 - then as i64);
+        let swap_from = history.swap.first().map(|(at, _)| *at);
+        Ok(Grow { path: show(base), net, changes, since, until, recorded_from, disk_change, swap, swap_change, swap_from, catching_up })
     }
 
     fn files(&self, live: &Live, path: &str, limit: usize) -> Result<Files> {

@@ -41,6 +41,8 @@ pub struct Tally {
     pub likely: BTreeMap<String, u64>,
     /// It worked there around that time, or another session has an equal claim.
     pub maybe: BTreeMap<String, u64>,
+    /// How much of `maybe` counts for other sessions too.
+    pub shared: u64,
     pub first: i64,
     pub last: i64,
 }
@@ -65,7 +67,12 @@ impl Found {
             *self.unknown.entry(a.folder.clone()).or_default() += a.bytes;
         } else {
             self.maybe += a.bytes;
-            ids.iter().for_each(|id| self.credit(id, a, false));
+            for id in ids {
+                self.credit(id, a, false);
+                if ids.len() > 1 {
+                    self.sessions.entry(id.clone()).or_default().shared += a.bytes;
+                }
+            }
         }
     }
 
@@ -77,6 +84,7 @@ impl Found {
             let t = self.sessions.entry(id).or_default();
             add(&mut t.likely, o.likely);
             add(&mut t.maybe, o.maybe);
+            t.shared += o.shared;
             t.first = [t.first, o.first].into_iter().filter(|at| *at > 0).min().unwrap_or(0);
             t.last = t.last.max(o.last);
         }
@@ -289,6 +297,7 @@ pub fn run(path: &Path, limit: usize, ask: impl Fn(&Request) -> Result<Response>
             likely: t.likely.values().sum(),
             places: places(if t.likely.is_empty() { &t.maybe } else { &t.likely }, 5),
             maybe: t.maybe.values().sum(),
+            shared: t.shared,
             first: t.first,
             last: t.last,
             id,

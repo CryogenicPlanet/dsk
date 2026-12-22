@@ -299,6 +299,9 @@ pub fn private_size(path: &[u8]) -> Option<u64> {
     (rc == 0 && out[0] == 12).then(|| u64::from(out[1]) | u64::from(out[2]) << 32)
 }
 
+/// Where macOS keeps the swap files, on a volume of their own.
+pub const SWAP: &str = "/System/Volumes/VM";
+
 /// Bytes APFS says a mounted volume consumes.
 pub fn volume_used(mount: &Path) -> Option<u64> {
     let c = cstr(mount.as_os_str().as_bytes()).ok()?;

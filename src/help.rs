@@ -70,7 +70,8 @@ JSON: the same as `dsk ls`.
 
 pub const GROW: &str = "\
 Goes back to when dsk first ran on this Mac, to the nearest 5 minutes, or to the hour for changes
-more than 2 days ago. The first line says how far back the answer goes.
+more than 2 days ago. The last line says when that was. For the whole disk it also shows what grew
+outside your files, such as swap.
 
 Examples:
   dsk grow                   The whole disk, last 24 hours
@@ -80,7 +81,10 @@ JSON:
   net                        Change in bytes; negative means it shrank
   changes[]                  path, bytes
   since, until               The time it covers
+  recorded_from              When dsk's history starts
   disk_change                Change in used space on the whole disk, according to APFS
+  swap, swap_change          Size of the swap files now, and its change, or null if not recorded
+  swap_from                  When dsk began to record swap
 ";
 
 pub const FILES: &str = "\
@@ -140,7 +144,8 @@ Compares when each file appeared with the commands in the chat logs of Claude Co
 Antigravity and Pi. It also covers sessions from before `dsk setup`. Nothing leaves this Mac.
 
   LIKELY    One session was running a command there at that moment.
-  MAYBE     It had worked there in the two hours before, or was one of several.
+  MAYBE     It had worked there in the two hours before, or was one of several. A * marks files that
+            count for other sessions too, so these don't add up.
 
 This is worked out afterwards, so check before you delete anything. Name a folder: the whole
 disk can take a minute or more.
@@ -151,7 +156,8 @@ Examples:
 
 JSON:
   total                      Bytes in the folder
-  culprits[]                 id, agent, title, transcript, likely, maybe, places[], first, last
+  culprits[]                 id, agent, title, transcript, likely, maybe, shared, places[], first,
+                             last; `shared` is the part of maybe that other sessions have too
   sessions                   How many sessions there are, beyond those listed too
   maybe, unknown             Not tied to one session, and made while none was working there
   not_read                   Bytes it did not look at
@@ -195,6 +201,9 @@ Examples:
 pub const WHY: &str = "\
 For when the disk is fuller than its folders explain. Lists APFS volumes, purgeable space, space in
 no mounted volume, deleted files that a program still holds open, and folders dsk can't read.
+
+/System/Volumes/VM is swap: memory that macOS moved to disk. A restart clears it. Don't delete the
+swap files, because they are in use.
 
 JSON:
   total, free, free_with_purgeable

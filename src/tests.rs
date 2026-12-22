@@ -217,7 +217,7 @@ fn save_and_load_round_trip() {
     d.clone("a/x", "b/x");
     let mut i = d.scan();
     i.history.record(b"a", 42, None, 1000);
-    i.history.sample_free(99, 1000);
+    i.history.sample(99, Some(5), 1000);
     let file = d.0.join("index.lz4");
     let before = everything(&mut i);
     store::save(&mut i, [9; 16], &file).unwrap();
@@ -226,6 +226,7 @@ fn save_and_load_round_trip() {
     assert_eq!(everything(&mut back), before);
     assert_eq!(back.history.changes, i.history.changes);
     assert_eq!(back.history.free, vec![(1000, 99)]);
+    assert_eq!(back.history.swap, vec![(1000, 5)]);
 
     let bytes = fs::read(&file).unwrap();
     fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
@@ -346,7 +347,7 @@ fn v2_index_migrates_to_v3_with_exact_totals() {
     assert!(orig.dead > 0);
     orig.settle_shared();
     orig.history.record(b"pure/a", 123, None, 5000);
-    orig.history.sample_free(777, 5000);
+    orig.history.sample(777, None, 5000);
     let expected = everything(&mut orig);
     let expected_overlap = orig.accounts().overlap;
 
@@ -399,6 +400,32 @@ fn old_history_gets_coarser_but_keeps_its_total() {
     h.prune(now);
     assert!(h.changes.len() < before);
     assert_eq!(h.changes.values().sum::<i64>(), 600);
+}
+
+#[test]
+fn swap_is_unknown_for_the_time_before_it_was_kept() {
+    let mut h = History::default();
+    h.sample(100, None, 0);
+    h.sample(90, Some(5), 10_000);
+    h.sample(80, Some(9), 20_000);
+    assert_eq!(h.swap_at(0), None);
+    assert_eq!(h.swap_at(9_900), Some(5), "samples are a little apart");
+    assert_eq!(h.swap_at(19_000), Some(9));
+    assert_eq!(h.free_at(0), Some((0, 100)));
+}
+
+#[test]
+fn growth_outside_files_is_explained() {
+    const GB: i64 = 1_000_000_000;
+    let g = |swap_change, catching_up| crate::proto::Grow {
+        path: "/".into(), net: 12 * GB, changes: vec![], since: 0, until: 9, recorded_from: 0,
+        disk_change: Some(25 * GB), swap: Some(16 * GB as u64), swap_change, swap_from: Some(5), catching_up,
+    };
+    let lines = |g| crate::render::beyond_files(&g).into_iter().map(|(b, t)| (b / GB, t.contains("swap"))).collect::<Vec<_>>();
+    assert_eq!(lines(g(Some(11 * GB), false)), [(11, true), (2, false)]);
+    assert_eq!(lines(g(Some(13 * GB), false)), [(13, true)], "nothing left to explain");
+    assert_eq!(lines(g(None, false)), [(13, true)], "perhaps swap");
+    assert_eq!(lines(g(Some(11 * GB), true)), [(11, true)], "files may still be missing");
 }
 
 /// Random edits, each applied incrementally on top of patched totals, must
@@ -1384,6 +1411,13 @@ mod blame {
         assert_eq!(judge(&[server, look.clone()], 1000, "w/target"), maybe(&["a", "b"]));
         let busy: Vec<Ran> = (0..9).map(|i| ran("a", &format!("a{i}"), 900 + i * 10, 901 + i * 10, false)).collect();
         assert_eq!(judge(&[busy.clone(), vec![look]].concat(), 1000, "w/target"), maybe(&["a", "b"]), "not the visitor alone");
+        let mut who = |r: &Ran| Who { session: r.session.clone(), agent: "claude".into(), cwd: "w".into(), parent: None, project: Some("w".into()), scratch: None };
+        let mut shared = |all: &[&Ran]| {
+            let found = replay(all, &[Arrival { at: 1000, folder: "w/target".into(), bytes: 7 }], &mut who, Path::new("/none"));
+            found.sessions.values().map(|t| t.shared).collect::<Vec<_>>()
+        };
+        assert_eq!(shared(&[&ran("a", "1", 100, 101, true), &ran("b", "2", 999, 1001, false)]), [7, 7]);
+        assert_eq!(shared(&[&build]), [0], "in doubt, but nobody else's");
         let later = ran("b", "2", 5000, 5100, false);
         assert_eq!(judge(&[busy, vec![later]].concat(), 5050, "w/target"), sure("b"), "the other one is long done");
     }

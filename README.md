@@ -61,7 +61,7 @@ couldn't read.
 ```sh
 dsk                       # free space, what grew today, and the biggest folders
 dsk ~/code --tree         # nested folders, 3 levels deep (--tree 5 for five)
-dsk grow --since 1h       # what grew and shrank in the last hour
+dsk grow --since 1h       # what grew and shrank in the last hour, swap included
 dsk files ~/code          # the largest files
 dsk why                   # where every byte is, including what no file scan can see
 ```
@@ -163,7 +163,8 @@ counts. If one agent starts another, the space goes to the one that did the work
 Note that `dsk` can't tell an agent's command from a program of yours that writes to the same project at the same time.
 
 `dsk blame` has less to go on. LIKELY means one session was running a command there at that moment. MAYBE means it had
-worked there in the two hours before, or was one of several. Check before you delete anything.
+worked there in the two hours before, or was one of several. A `*` marks files that count for more than one session.
+Check before you delete anything.
 
 </details>
 

@@ -101,11 +101,21 @@ pub struct Grow {
     pub path: String,
     pub net: i64,
     pub changes: Vec<Change>,
-    /// When recording began, if later than the start asked for.
+    /// The start asked for, or `recorded_from` if that is later.
     pub since: i64,
     pub until: i64,
+    /// When dsk's history starts. 0 from a daemon that is too old to say.
+    #[serde(default)]
+    pub recorded_from: i64,
     /// Whole-disk change according to APFS, and when its first sample was.
     pub disk_change: Option<i64>,
+    /// Swap files now, and how much they grew if that was recorded all along.
+    #[serde(default)]
+    pub swap: Option<u64>,
+    #[serde(default)]
+    pub swap_change: Option<i64>,
+    #[serde(default)]
+    pub swap_from: Option<i64>,
     pub catching_up: bool,
 }
 
@@ -224,6 +234,8 @@ pub struct Culprit {
     /// Added where it had worked shortly before, or by one of several sessions
     /// working there.
     pub maybe: u64,
+    /// The part of `maybe` that other sessions have in theirs too.
+    pub shared: u64,
     pub first: i64,
     pub last: i64,
 }

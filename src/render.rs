@@ -140,7 +140,36 @@ pub fn grow(g: &Grow) {
     if g.changes.is_empty() {
         println!("{}", dim("no change recorded"));
     }
+    // A daemon too old to say when its history starts does not know swap either.
+    if g.path == "/" && g.recorded_from > 0 {
+        for (bytes, what) in beyond_files(g) {
+            println!("{}  {what}", signed_color(bytes));
+        }
+    }
+    if g.recorded_from > 0 {
+        let start = format!("dsk's history starts {}, {} ago", sys::date(g.recorded_from), age(g.until - g.recorded_from));
+        // `since` is later than that unless the question went back further.
+        println!("{}", if g.since > g.recorded_from { dim(&start) } else { format!("{start}, so this can't go back further") });
+    }
     catching_up_note(g.catching_up);
+}
+
+/// Smaller differences come and go by themselves.
+const WORTH_SAYING: u64 = 100_000_000;
+
+/// What the whole disk's change holds besides files.
+pub fn beyond_files(g: &Grow) -> Vec<(i64, String)> {
+    let swap = (g.swap_change.unwrap_or(0), "swap: memory that macOS moved to disk, which a restart clears".into());
+    let why = match (g.swap, g.swap_change) {
+        (Some(now), None) => {
+            let since = sys::date(g.swap_from.unwrap_or(g.until));
+            format!("in no file: perhaps swap, which is {} now (dsk only has its size since {since})", size(now))
+        }
+        _ => "in no file dsk can see, such as deleted files still open; try `dsk why`".into(),
+    };
+    // Files that are yet to be read would look like space in no file.
+    let rest = g.disk_change.filter(|_| !g.catching_up).map_or(0, |d| d - g.net - swap.0);
+    [swap, (rest, why)].into_iter().filter(|(bytes, _)| bytes.unsigned_abs() >= WORTH_SAYING).collect()
 }
 
 pub fn files(f: &Files) {
@@ -214,15 +243,19 @@ pub fn blame(b: &Blame) {
     println!("{} in {}", bold(&size(b.total)), bold(&nice(&b.path)));
     if !b.culprits.is_empty() {
         let width = short_id(b.culprits.iter().map(|c| c.id.as_str()));
-        println!("\n{}", dim(&format!("{:>9}  {:>9}  {:<12}  {:<11}  {:<width$}  MOSTLY IN", "LIKELY", "MAYBE", "LAST ADDED", "AGENT", "SESSION")));
+        println!("\n{}", dim(&format!("{:>9}  {:>9}   {:<12}  {:<11}  {:<width$}  MOSTLY IN", "LIKELY", "MAYBE", "LAST ADDED", "AGENT", "SESSION")));
         for c in &b.culprits {
             let id: String = c.id.chars().take(width).collect();
             let place = c.places.first().map_or(String::new(), |p| nice(&p.path));
             let title = c.title.as_ref().map_or(String::new(), |t| dim(&format!("  {}", one_line(t, 50))));
             let last = if c.last > 0 { sys::date(c.last) } else { String::new() };
-            let maybe = dim(&format!("{:>9}", if c.maybe > 0 { size(c.maybe) } else { "-".into() }));
+            let star = if c.shared > 0 { '*' } else { ' ' };
+            let maybe = dim(&format!("{:>9}{star}", if c.maybe > 0 { size(c.maybe) } else { "-".into() }));
             println!("{:>9}  {maybe}  {last:<12}  {:<11}  {id:<width$}  {place}{title}", size(c.likely), c.agent);
         }
+    }
+    if b.culprits.iter().any(|c| c.shared > 0) {
+        println!("{}", dim("* other sessions have some of the same files in their MAYBE, so don't add these up"));
     }
     let likely = b.total.saturating_sub(b.maybe + b.unknown);
     println!();
@@ -430,9 +463,13 @@ fn print_why(w: &Why, data_used: u64) {
         line(p, "more that macOS would purge on demand (Finder counts this as free)");
     }
     for (path, used) in &w.volumes {
-        line(*used, path);
+        line(*used, &if path == sys::SWAP { format!("{path}  (swap)") } else { path.clone() });
     }
     line(w.unmounted, "unmounted volumes, such as Recovery");
+    if w.volumes.iter().any(|(path, used)| path == sys::SWAP && *used > 2_000_000_000) {
+        println!("{}", dim("swap is memory that macOS moved to disk. A restart clears it, and quitting apps may shrink it."));
+        println!("{}", dim("Don't delete the swap files: they are in use."));
+    }
     println!("\n{}", bold("Your files, four ways"));
     line(w.files_logical, "what files claim (counts holes in sparse files)");
     line(w.files_du, "what du adds up (counts every clone in full)");

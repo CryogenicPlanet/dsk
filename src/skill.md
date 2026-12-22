@@ -41,4 +41,5 @@ and its JSON fields. Read those rather than guess.
 2. The "elsewhere" group may belong to someone else. Leave it alone unless you know that you made it.
 3. For anything this session didn't make, show the user the paths and what each one FREES, and ask before you delete.
 4. Prefer a tool's own cleanup, such as `cargo clean` or `pnpm store prune`, to deleting its folders.
-5. Run `dsk` again and report the free space before and after.
+5. Never delete swap files or the sleep image. If `dsk why` shows a lot of swap, tell the user that a restart clears it.
+6. Run `dsk` again and report the free space before and after.

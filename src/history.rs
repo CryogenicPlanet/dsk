@@ -13,6 +13,9 @@ pub struct History {
     pub changes: FxHashMap<(i64, Box<[u8]>), i64>,
     /// Free bytes in the container over time, oldest first.
     pub free: Vec<(i64, u64)>,
+    /// Bytes of swap files over time, oldest first. Begins later than `free`
+    /// in an index from before dsk kept it.
+    pub swap: Vec<(i64, u64)>,
     /// Changes not yet credited to agent sessions. Never saved.
     pub uncredited: Vec<Change>,
 }
@@ -25,6 +28,11 @@ fn bucket(at: i64, now: i64) -> i64 {
         _ => DAY,
     };
     at - at.rem_euclid(width)
+}
+
+/// The sample closest to a moment, if any.
+fn closest(samples: &[(i64, u64)], at: i64) -> Option<(i64, u64)> {
+    samples.iter().copied().min_by_key(|(t, _)| (t - at).abs())
 }
 
 /// A folder that came or went, and whether it is still known elsewhere.
@@ -42,15 +50,22 @@ impl History {
         *self.changes.entry((bucket(now, now), path.into())).or_default() += bytes;
     }
 
-    pub fn sample_free(&mut self, free: u64, now: i64) {
+    pub fn sample(&mut self, free: u64, swap: Option<u64>, now: i64) {
         if self.free.last().is_none_or(|(at, _)| now - at >= MINUTE) {
             self.free.push((now, free));
+            self.swap.extend(swap.map(|s| (now, s)));
         }
     }
 
     /// Free space at the sample closest to `at`, if any.
     pub fn free_at(&self, at: i64) -> Option<(i64, u64)> {
-        self.free.iter().copied().min_by_key(|(t, _)| (t - at).abs())
+        closest(&self.free, at)
+    }
+
+    /// Swap at the sample closest to `at`, unless it was not kept yet then.
+    pub fn swap_at(&self, at: i64) -> Option<u64> {
+        self.swap.first().filter(|(first, _)| *first <= at + 5 * MINUTE)?;
+        closest(&self.swap, at).map(|(_, swap)| swap)
     }
 
     /// Net change per directory since a moment.
@@ -71,12 +86,14 @@ impl History {
             *self.changes.entry((bucket(at, now), path)).or_default() += bytes;
         }
         self.changes.retain(|_, bytes| *bytes != 0);
-        let mut last = i64::MIN;
-        self.free.retain(|(at, _)| {
-            let slot = if now - at <= 2 * DAY { *at } else { bucket(*at, now) };
-            let keep = *at > old && slot != last;
-            last = slot;
-            keep
-        });
+        for samples in [&mut self.free, &mut self.swap] {
+            let mut last = i64::MIN;
+            samples.retain(|(at, _)| {
+                let slot = if now - at <= 2 * DAY { *at } else { bucket(*at, now) };
+                let keep = *at > old && slot != last;
+                last = slot;
+                keep
+            });
+        }
     }
 }
