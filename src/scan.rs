@@ -30,6 +30,10 @@ pub const BIG_FILE: u64 = 32 << 20;
 /// A file modified this recently may still be open and growing, which
 /// FSEvents does not report until it is closed.
 const HOT_SECS: i64 = 10;
+/// A file written this recently may hold more blocks than its size needs. macOS
+/// can take those back later, and FSEvents does not report that at all.
+const SPARE_SECS: i64 = 24 * 3600;
+const BLOCK: u64 = 4096;
 
 #[derive(Debug, Clone)]
 pub struct Child {
@@ -114,7 +118,8 @@ pub fn list(path: &[u8], ino: u64, dev: i32, known: Known<'_>, buf: &mut Buffer)
             own.files += 1;
             own.logical += logical;
             own.alloc += alloc;
-            out.hot |= e.mtime > now - HOT_SECS;
+            let spare = alloc > logical.next_multiple_of(BLOCK);
+            out.hot |= e.mtime > now - if spare { SPARE_SECS } else { HOT_SECS };
             let is_shared = nlink > 1 || refcnt > 1;
             if is_shared {
                 let key = if clone_id == 0 { e.ino } else { clone_id };
