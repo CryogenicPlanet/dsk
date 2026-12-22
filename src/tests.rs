@@ -917,11 +917,21 @@ mod sessions {
     }
 
     #[test]
+    fn versions_are_read_and_compared_by_number() {
+        use crate::upgrade::{version, version_in};
+        assert_eq!(version_in("https://github.com/x/dsk/releases/tag/v0.10.2\n"), Some("0.10.2"));
+        assert_eq!(version_in("https://github.com/x/dsk/releases"), None);
+        assert_eq!(version_in("https://github.com/x/dsk/releases/tag/v1.0-beta"), None);
+        assert!(version("0.10.0") > version("0.9.9"));
+        assert!(version(env!("CARGO_PKG_VERSION")).is_some());
+    }
+
+    #[test]
     fn documented_commands_exist() {
         use crate::help::*;
         use clap::Parser;
         let skill = include_str!("skill.md");
-        let help = [MAIN, LS, TOP, GROW, FILES, SESSION, AGENTS, BLAME, ALERTS, SETUP, WHY, STATUS].join("\n");
+        let help = [MAIN, LS, TOP, GROW, FILES, SESSION, AGENTS, BLAME, ALERTS, SETUP, UPGRADE, WHY, STATUS].join("\n");
         // Examples stand at the start of a line, before a comment, and other
         // mentions stand in backticks.
         let examples = help.lines().chain(skill.lines()).map(str::trim_start).filter(|l| l.starts_with("dsk ") && !l.starts_with("dsk only"));

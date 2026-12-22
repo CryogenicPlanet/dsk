@@ -20,6 +20,7 @@ mod spread;
 mod store;
 mod sys;
 mod transcripts;
+mod upgrade;
 #[cfg(test)]
 mod tests;
 
@@ -133,6 +134,16 @@ enum Command {
         /// Take the hooks and the skill out again
         #[arg(long)]
         remove: bool,
+        /// Refresh the hooks and the skill of agents already set up, without asking
+        #[arg(long, conflicts_with_all = ["agents", "remove"])]
+        update: bool,
+    },
+    /// Install the latest version of dsk
+    #[command(after_long_help = help::UPGRADE)]
+    Upgrade {
+        /// Only say whether there is a newer version
+        #[arg(long)]
+        check: bool,
     },
     /// Called by agent hooks
     #[command(hide = true)]
@@ -262,7 +273,9 @@ fn run(cli: Cli) -> Result<()> {
         (Some(Command::Daemon), _) => return daemon::run(),
         (Some(Command::Stop), _) => return client::stop(),
         (Some(Command::Hook { agent }), _) => return hook::run(agent),
-        (Some(Command::Setup { agents, remove }), _) => return setup::run(&agents, !remove),
+        (Some(Command::Setup { update: true, .. }), _) => return setup::update(),
+        (Some(Command::Setup { agents, remove, .. }), _) => return setup::run(&agents, !remove),
+        (Some(Command::Upgrade { check }), _) => return upgrade::run(check),
         (Some(Command::Alerts { every, below, off, reset }), _) => return set_alerts(every, below, off, reset, cli.json),
         (Some(Command::Session { id }), _) => {
             let id = id.map_or_else(hook::current_session, Ok)?;

@@ -29,7 +29,8 @@ dsk          # the first run reads the whole disk, which takes about a minute
 dsk setup    # optional: asks which agents to track, and teaches them dsk
 ```
 
-That's it! `dsk` stays up to date in the background from here on.
+That's it! `dsk` keeps up with your disk in the background from here on. When there's a new version, `dsk upgrade`
+installs it.
 
 Codex asks you to approve new hooks. Open `codex` in a terminal, run `/hooks`, and approve the ones from `dsk`.
 
@@ -172,8 +173,8 @@ Check before you delete anything.
 <summary>What <code>dsk setup</code> adds to your agents</summary>
 
 **A skill.** It tells an agent to reach for `dsk` instead of `du` or `find -size`, and to ask you before it deletes
-anything it didn't make. [It's short](src/skill.md), and points to `dsk --help` for the rest. Run `dsk setup` again
-after an update to get the latest one.
+anything it didn't make. [It's short](src/skill.md), and points to `dsk --help` for the rest. `dsk upgrade` keeps
+it up to date.
 
 **Hooks.** They record the space each session adds. They take about 25 milliseconds per command, and never approve or
 block one. If `dsk` is busy, a command waits 2.3 seconds at most. `dsk` keeps its records on your Mac for 30 days.

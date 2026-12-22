@@ -189,13 +189,24 @@ What it adds:
 
 In a terminal it also offers to add an alias to ~/.zshrc that has dsk answer `du`.
 
-Everything else in the agents' settings stays as it is. Run it again after updating dsk, to update
-the skill too. Codex skips new hooks until you approve them: open codex and run /hooks.
+Everything else in the agents' settings stays as it is. `dsk upgrade` updates the hooks and the
+skill too, for the agents that have them. Codex skips new hooks until you approve them: open codex and run /hooks.
 
 Examples:
   dsk setup                  Asks which agents
   dsk setup claude pi        Only these agents, without asking
+  dsk setup --update         Refreshes the agents already set up; `dsk upgrade` does this too
   dsk setup --remove         Takes out the hooks, the skill and the alias
+";
+
+pub const UPGRADE: &str = "\
+Downloads the latest release from GitHub, checks its SHA-256, and replaces this binary where it is.
+Then it restarts the background process, and updates the hooks and the skill of agents that are
+already set up. The index and its history stay. dsk looks for new versions only when you run this.
+
+Examples:
+  dsk upgrade
+  dsk upgrade --check        Only says whether there is a newer version
 ";
 
 pub const WHY: &str = "\

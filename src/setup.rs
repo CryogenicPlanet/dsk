@@ -616,6 +616,10 @@ fn remove_alias(home: &Path) -> Result<()> {
     Ok(())
 }
 
+fn has_skill((_, skill): &(PathBuf, PathBuf)) -> bool {
+    read(skill).ok().flatten().is_some_and(|s| s.contains(SKILL_MARK))
+}
+
 /// Asks which of the agents on this Mac to set up. `None` when the user would
 /// rather not.
 fn ask_which(home: &Path) -> Result<Option<Vec<Harness>>> {
@@ -625,7 +629,6 @@ fn ask_which(home: &Path) -> Result<Option<Vec<Harness>>> {
     }
     println!("{}", bold("Set up dsk for your agents"));
     println!("{}\n", dim("Hooks note how much space each one adds, and a skill teaches it to use dsk."));
-    let has_skill = |(_, skill): &(PathBuf, PathBuf)| read(skill).ok().flatten().is_some_and(|s| s.contains(SKILL_MARK));
     let note = |harness: &Harness, places: &[(PathBuf, PathBuf)]| {
         let only = matches!(harness, Harness::Taught(..)).then_some("skill only");
         let done = places.iter().all(has_skill).then_some("already set up");
@@ -665,18 +668,40 @@ pub fn run(only: &[Harness], install: bool) -> Result<()> {
     let all = || HARNESSES.iter().copied().filter(|h| !install || h.is_installed(&home)).collect();
     let answer = if asks { ask_which(&home)? } else { Some(if only.is_empty() { all() } else { only.to_vec() }) };
     let Some(wanted) = answer else { return Ok(()) };
+    for harness in wanted.iter().filter(|h| only.contains(h) && h.places(&home).is_empty()) {
+        println!("{} {:<14} not on this Mac", dim("–"), harness.name());
+    }
+    let places: Vec<_> = wanted.iter().map(|h| (*h, h.places(&home))).collect();
+    let done = apply(&places, &exe, install);
+    if install && only.is_empty() && !HARNESSES.iter().any(|h| h.is_installed(&home)) {
+        println!("Found none of the agents dsk knows. `dsk setup --help` lists them.");
+    }
+    if asks {
+        offer_alias(&home)?;
+    } else if !install && only.is_empty() {
+        remove_alias(&home)?;
+    }
+    done
+}
+
+/// Brings the hooks and the skill up to date wherever they already are.
+pub fn update() -> Result<()> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let exe = std::env::current_exe().context("finding the dsk binary")?.to_string_lossy().into_owned();
+    let set_up = |h: &Harness| (*h, h.places(&home).into_iter().filter(has_skill).collect());
+    apply(&HARNESSES.iter().map(set_up).collect::<Vec<_>>(), &exe, true)
+}
+
+/// Changes each agent's folders, and says what happened to each.
+fn apply(wanted: &[(Harness, Vec<(PathBuf, PathBuf)>)], exe: &str, install: bool) -> Result<()> {
     let mut failed = false;
-    for harness in &wanted {
-        let places = harness.places(&home);
-        if places.is_empty() && only.contains(harness) {
-            println!("{} {:<14} not on this Mac", dim("–"), harness.name());
-        }
+    for (harness, places) in wanted {
         for (folder, skill) in places {
             let hooks = match harness {
-                Harness::Tracked(agent) => edit(*agent, &folder.join(hooks_file(*agent)), &exe, install).map(Some),
+                Harness::Tracked(agent) => edit(*agent, &folder.join(hooks_file(*agent)), exe, install).map(Some),
                 Harness::Taught(..) => Ok(None),
             };
-            let skill = edit_skill(&skill, install);
+            let skill = edit_skill(skill, install);
             let approve = *harness == Harness::Tracked(Agent::Codex) && install && matches!(hooks, Ok(Some(true)));
             let place = dim(&nice(&folder.to_string_lossy()));
             match (hooks, skill) {
@@ -692,14 +717,6 @@ pub fn run(only: &[Harness], install: bool) -> Result<()> {
                 println!("  {:<14} Codex skips new hooks until you approve them: open codex and run /hooks", "");
             }
         }
-    }
-    if install && only.is_empty() && !HARNESSES.iter().any(|h| h.is_installed(&home)) {
-        println!("Found none of the agents dsk knows. `dsk setup --help` lists them.");
-    }
-    if asks {
-        offer_alias(&home)?;
-    } else if !install && only.is_empty() {
-        remove_alias(&home)?;
     }
     if failed { Err(Error::Usage("not everything was changed".into())) } else { Ok(()) }
 }
