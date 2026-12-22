@@ -89,7 +89,7 @@ Add `--json` for exact bytes, or `--no-index` to read a folder straight from dis
 
 ### Use it as `du`
 
-Add this to `~/.zshrc`, and `du` gets its answers from `dsk`:
+`dsk setup` offers to add this to your `~/.zshrc`, and then `du` gets its answers from `dsk`:
 
 ```sh
 alias du='dsk --compatibility'
@@ -169,8 +169,8 @@ after an update to get the latest one.
 block one. If `dsk` is busy, a command waits 2.3 seconds at most. `dsk` keeps its records on your Mac for 30 days.
 
 `dsk setup` asks which agents you want. `dsk setup claude pi` sets up the ones you name without asking, and a script that
-names none gets all of them. `dsk setup --remove` takes the hooks and the skill out
-again.
+names none gets all of them. `dsk setup --remove` takes the hooks, the skill
+and the `du` alias out again.
 
 </details>
 

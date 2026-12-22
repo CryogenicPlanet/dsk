@@ -177,13 +177,15 @@ For each one it adds:
             approve or block a command.
   A skill   Teaches the agent to use dsk instead of `du` and `find -size`, and how to clean up.
 
+In a terminal it also offers to add an alias to ~/.zshrc that has dsk answer `du`.
+
 Everything else in the agents' settings stays as it is. Run it again after updating dsk, to update
 the skill too. Codex skips new hooks until you approve them: open codex and run /hooks.
 
 Examples:
   dsk setup                  Asks which agents
   dsk setup claude pi        Only these agents, without asking
-  dsk setup --remove         Takes the hooks and the skill out of all of them
+  dsk setup --remove         Takes out the hooks, the skill and the alias
 ";
 
 pub const WHY: &str = "\

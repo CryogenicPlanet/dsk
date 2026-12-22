@@ -858,6 +858,20 @@ mod sessions {
     }
 
     #[test]
+    fn the_du_alias_leaves_the_rest_of_zshrc_alone() {
+        use crate::setup::with_alias;
+        for old in ["", "export A=1\n", "alias du=\"$HOME/bin/rdu\"\n\n# end\n"] {
+            let new = with_alias(old, true);
+            assert!(new.starts_with(old) && new[old.len()..].starts_with("alias du='dsk --compatibility' #") && new.ends_with('\n'));
+            assert_eq!(with_alias(&new, true), new);
+            assert_eq!(with_alias(&new, false), old);
+        }
+        assert!(with_alias("export A=1", true).starts_with("export A=1\nalias du="));
+        let own = "alias du='dsk --compatibility'\n";
+        assert_eq!(with_alias(own, false), own);
+    }
+
+    #[test]
     fn setup_understands_which_agents_were_picked() {
         use crate::setup::picked;
         assert_eq!(picked("", 3), Some(vec![0, 1, 2]));

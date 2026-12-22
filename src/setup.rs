@@ -291,6 +291,69 @@ fn edit(agent: Agent, path: &Path, exe: &str, install: bool) -> Result<bool> {
 
 const SKILL_FILE: &str = "skills/dsk/SKILL.md";
 
+const ALIAS: &str = "alias du='dsk --compatibility'";
+const ALIAS_MARK: &str = " # added by `dsk setup`";
+
+/// A `.zshrc` with our alias as its last line, where it wins over an earlier
+/// one for `du`, or without it. Every other line stays.
+pub fn with_alias(old: &str, install: bool) -> String {
+    let mut new: String = old.split_inclusive('\n').filter(|l| !l.trim_end().ends_with(ALIAS_MARK)).collect();
+    if install {
+        if !new.is_empty() && !new.ends_with('\n') {
+            new.push('\n');
+        }
+        new.push_str(&format!("{ALIAS}{ALIAS_MARK}\n"));
+    }
+    new
+}
+
+/// Where zsh reads aliases from. The real file, if it is a symlink.
+fn zshrc(home: &Path) -> PathBuf {
+    let path = std::env::var_os("ZDOTDIR").filter(|d| !d.is_empty()).map_or_else(|| home.to_path_buf(), PathBuf::from).join(".zshrc");
+    path.canonicalize().unwrap_or(path)
+}
+
+/// Offers to have `du` answered by dsk, unless it already is.
+fn offer_alias(home: &Path) -> Result<()> {
+    if !std::env::var("SHELL").is_ok_and(|s| s.ends_with("/zsh")) {
+        println!("\nTo have `du` answered by dsk too, add this to your shell's settings:\n  {ALIAS}");
+        return Ok(());
+    }
+    let path = zshrc(home);
+    let old = read(&path)?;
+    let text = old.as_deref().unwrap_or_default();
+    let last = text.lines().map(str::trim_start).rfind(|l| l.starts_with("alias du="));
+    if last.is_some_and(|l| l.starts_with(ALIAS)) {
+        return Ok(());
+    }
+    let shown = nice(&path.to_string_lossy());
+    println!("\ndsk can answer `du` too, with the same options and numbers. This adds a line to {shown}:\n  {ALIAS}");
+    if let Some(last) = last {
+        println!("It takes over from this one, which stays in the file:\n  {last}");
+    }
+    print!("Add it? [Y/n] ");
+    std::io::stdout().flush().context("asking")?;
+    let mut answer = String::new();
+    let read = std::io::stdin().read_line(&mut answer).context("reading your answer")?;
+    if read == 0 || !matches!(answer.trim().to_lowercase().as_str(), "" | "y" | "yes") {
+        println!("Left {shown} as it was.");
+        return Ok(());
+    }
+    replace(&path, old.as_deref(), &with_alias(text, true))?;
+    println!("Added. It works in new terminals; `dsk setup --remove` takes it out again.");
+    Ok(())
+}
+
+fn remove_alias(home: &Path) -> Result<()> {
+    let path = zshrc(home);
+    if let Some(old) = read(&path)?
+        && replace(&path, Some(&old), &with_alias(&old, false))?
+    {
+        println!("{:<12} removed from {}", "du alias", nice(&path.to_string_lossy()));
+    }
+    Ok(())
+}
+
 /// Reads an answer such as "1 3" or "1,3" for a list of `count` items. Nothing
 /// means all of them, and `None` means it makes no sense.
 pub fn picked(answer: &str, count: usize) -> Option<Vec<usize>> {
@@ -375,8 +438,10 @@ pub fn run(only: &[Agent], install: bool) -> Result<()> {
     if !found && only.is_empty() {
         println!("found none of the agents dsk knows: Claude Code, Codex, Antigravity, Pi");
     }
-    if asks && found {
-        println!("\nTo have `du` answered by dsk too, add this line to ~/.zshrc:\n  alias du='dsk --compatibility'");
+    if asks {
+        offer_alias(&home)?;
+    } else if !install && only.is_empty() {
+        remove_alias(&home)?;
     }
     failed.map_or(Ok(()), Err)
 }
