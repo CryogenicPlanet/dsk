@@ -25,7 +25,7 @@ else
   name="$(basename "$dir")" runs="${RUNS:-5}" warmup=2 unit=ms probe="$dir/.dsk-demo-$$"
 fi
 command -v hyperfine >/dev/null || { echo "Install hyperfine first: brew install hyperfine"; exit 1; }
-command -v dsk >/dev/null || { echo "Install dsk first: curl -fsSL https://dsk.slop.cryo.wtf/install | bash"; exit 1; }
+command -v dsk >/dev/null || { echo "Install dsk first: curl -fsSL https://dsk.clanking.cryo.wtf/install | bash"; exit 1; }
 
 # hyperfine picks minutes for find, which would show dsk as 0.0. Version 1 names units differently.
 if hyperfine --help | grep -q -- --metrics; then

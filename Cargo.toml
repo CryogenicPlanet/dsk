@@ -5,7 +5,7 @@ edition = "2024"
 description = "Fast, honest, incremental disk usage for APFS"
 license = "MIT"
 repository = "https://github.com/CryogenicPlanet/dsk"
-homepage = "https://dsk.slop.cryo.wtf"
+homepage = "https://dsk.clanking.cryo.wtf"
 publish = false
 
 [dependencies]

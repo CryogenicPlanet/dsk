@@ -24,7 +24,7 @@ Look at `node_modules`: `du` says 9.8 GB, but deleting it frees only 410 MB, bec
 ## Getting started
 
 ```sh
-curl -fsSL https://dsk.slop.cryo.wtf/install | bash
+curl -fsSL https://dsk.clanking.cryo.wtf/install | bash
 dsk          # the first run reads the whole disk, which takes about a minute
 dsk setup    # optional: tracks what your agents add, and teaches them dsk
 ```
