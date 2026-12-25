@@ -69,7 +69,7 @@ JSON: the same as `dsk ls`.
 ";
 
 pub const GROW: &str = "\
-Goes back to when dsk first ran on this Mac, to the nearest 5 minutes, or to the hour for changes
+Goes back to when dsk first ran on this computer, to the nearest 5 minutes, or to the hour for changes
 more than 2 days ago. The last line says when that was. For the whole disk it also shows what grew
 outside your files, such as swap.
 
@@ -141,7 +141,7 @@ JSON:
 
 pub const BLAME: &str = "\
 Compares when each file appeared with the commands in the chat logs of Claude Code, Codex,
-Antigravity and Pi. It also covers sessions from before `dsk setup`. Nothing leaves this Mac.
+Antigravity and Pi. It also covers sessions from before `dsk setup`. Nothing leaves this computer.
 
   LIKELY    One session was running a command there at that moment.
   MAYBE     It had worked there in the two hours before, or was one of several. A * marks files that
@@ -176,7 +176,7 @@ Examples:
 ";
 
 pub const SETUP: &str = "\
-In a terminal, it lists the agents on this Mac and asks which to set up. Name them to skip the
+In a terminal, it lists the agents on this computer and asks which to set up. Name them to skip the
 question. Scripts aren't asked, and get all of them.
 
 What it adds:
@@ -187,7 +187,8 @@ What it adds:
             For those, and for amp, augment, cline, continue, crush, goose, grok, hermes, junie,
             kilo, kiro, openclaw, openhands, qwen, roo, trae and windsurf.
 
-In a terminal it also offers to add an alias to ~/.zshrc that has dsk answer `du`.
+In a terminal on macOS it also offers to add an alias to ~/.zshrc that has dsk answer `du`. On Linux
+with btrfs, it offers a helper that makes restarts faster.
 
 Everything else in the agents' settings stays as it is. `dsk upgrade` updates the hooks and the
 skill too, for the agents that have them. Codex skips new hooks until you approve them: open codex and run /hooks.
@@ -196,7 +197,7 @@ Examples:
   dsk setup                  Asks which agents
   dsk setup claude pi        Only these agents, without asking
   dsk setup --update         Refreshes the agents already set up; `dsk upgrade` does this too
-  dsk setup --remove         Takes out the hooks, the skill and the alias
+  dsk setup --remove         Takes out the hooks, the skill, the alias and the helper
 ";
 
 pub const UPGRADE: &str = "\
@@ -216,6 +217,9 @@ no mounted volume, deleted files that a program still holds open, and folders ds
 /System/Volumes/VM is swap: memory that macOS moved to disk. A restart clears it. Don't delete the
 swap files, because they are in use.
 
+On Linux there are no volumes to list. Compressed files take less than dsk and du say, so on btrfs
+the files can add up to more than the filesystem uses.
+
 JSON:
   total, free, free_with_purgeable
   volumes[]                  [mount point, bytes]
@@ -229,4 +233,10 @@ pub const STATUS: &str = "\
 Shows whether the first scan is done, how many files and folders are indexed, how much memory the
 background process uses, and which folders it can't read. To let it read protected ones such as Mail,
 give your terminal Full Disk Access, then run `dsk stop` and `dsk rescan`.
+
+On Linux it also says when folders can't be watched for changes, because there are more of them than
+fs.inotify.max_user_watches allows. Those are read again when you ask about them.
+
+After a restart, Linux can't tell dsk what it missed. Files edited in place are then found in the
+background. On btrfs, `dsk setup --btrfs-helper` makes that exact and immediate.
 ";

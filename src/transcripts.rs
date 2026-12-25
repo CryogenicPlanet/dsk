@@ -487,6 +487,6 @@ pub fn started(t: &Transcript) -> Option<i64> {
 pub fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).and_then(|h| sys::real_path(&h).ok()).map_or_else(PathBuf::new, |b| {
         let real = String::from_utf8_lossy(&b).into_owned();
-        real.strip_prefix(crate::daemon::VOLUME).unwrap_or(&real).into()
+        sys::as_shown(&real).into()
     })
 }

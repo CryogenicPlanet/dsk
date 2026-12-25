@@ -8,7 +8,7 @@ pub enum Error {
     NotIndexed(PathBuf),
     #[error("{0} is not in the index (it may have just been deleted)")]
     NotFound(String),
-    #[error("could not start watching for changes (FSEvents refused the stream)")]
+    #[error("could not start watching for changes")]
     Watch,
     #[error("saved index is unusable: {0}")]
     BadIndex(&'static str),

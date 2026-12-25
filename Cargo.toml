@@ -1,6 +1,6 @@
 [package]
 name = "dsk"
-version = "0.3.2"
+version = "0.4.0-beta.1"
 edition = "2024"
 description = "Fast, honest, incremental disk usage for APFS"
 license = "MIT"

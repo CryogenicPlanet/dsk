@@ -80,6 +80,17 @@ pub struct Big {
     pub dataless: bool,
 }
 
+/// Up to when the index is known to hold every change. Only used where the
+/// system does not remember changes itself.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub at: i64,
+    /// Generation of each btrfs subvolume, by the inode of its top folder.
+    pub volumes: Vec<(u64, u64)>,
+    /// Folders that were still to be read again.
+    pub waiting: Vec<Box<[u8]>>,
+}
+
 pub const DEAD: u8 = 1;
 pub const UNREADABLE: u8 = 2;
 
@@ -112,6 +123,7 @@ pub struct Index {
     /// Shared so that folders can be read without holding the index lock.
     pub measured: Arc<MeasuredFiles>,
     pub history: History,
+    pub checkpoint: Option<Checkpoint>,
     pub dead: usize,
     /// FSEvents position this index is known to be current with.
     pub event_id: u64,
@@ -318,7 +330,7 @@ impl Index {
 
     #[cfg(test)]
     pub fn known(&self, refresh: bool) -> Known<'_> {
-        Known { files: &self.measured, refresh }
+        Known { files: &self.measured, refresh, watches: None }
     }
 
     pub fn len(&self) -> usize {

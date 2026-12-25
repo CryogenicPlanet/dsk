@@ -578,6 +578,10 @@ fn zshrc(home: &Path) -> PathBuf {
 
 /// Offers to have `du` answered by dsk, unless it already is.
 fn offer_alias(home: &Path) -> Result<()> {
+    // On Linux, dsk only passes it on to the real one.
+    if cfg!(target_os = "linux") {
+        return Ok(());
+    }
     if !std::env::var("SHELL").is_ok_and(|s| s.ends_with("/zsh")) {
         println!("\nTo have `du` answered by dsk too, add this to your shell's settings:\n  {ALIAS}");
         return Ok(());
@@ -669,7 +673,7 @@ pub fn run(only: &[Harness], install: bool) -> Result<()> {
     let answer = if asks { ask_which(&home)? } else { Some(if only.is_empty() { all() } else { only.to_vec() }) };
     let Some(wanted) = answer else { return Ok(()) };
     for harness in wanted.iter().filter(|h| only.contains(h) && h.places(&home).is_empty()) {
-        println!("{} {:<14} not on this Mac", dim("–"), harness.name());
+        println!("{} {:<14} not on this computer", dim("–"), harness.name());
     }
     let places: Vec<_> = wanted.iter().map(|h| (*h, h.places(&home))).collect();
     let done = apply(&places, &exe, install);
@@ -678,8 +682,12 @@ pub fn run(only: &[Harness], install: bool) -> Result<()> {
     }
     if asks {
         offer_alias(&home)?;
+        #[cfg(target_os = "linux")]
+        crate::btrfs::offer()?;
     } else if !install && only.is_empty() {
         remove_alias(&home)?;
+        #[cfg(target_os = "linux")]
+        crate::btrfs::set_up(false)?;
     }
     done
 }

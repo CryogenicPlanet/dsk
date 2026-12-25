@@ -5,6 +5,7 @@ use crate::error::{Context, Error, Result};
 use crate::proto::{Phase, Request, Response};
 use crate::sys;
 use std::io::{BufRead, BufReader, ErrorKind, IsTerminal, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -56,10 +57,29 @@ pub fn start_if_stopped(paths: &Paths) -> Result<()> {
     }
 }
 
+/// Connects to a running daemon. While a new version takes over, which is only
+/// done on Linux, nobody listens for a moment, but the lock is still held.
+fn reach(paths: &Paths) -> std::io::Result<UnixStream> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match UnixStream::connect(paths.socket()) {
+            Err(e) if cfg!(target_os = "linux") && e.kind() == ErrorKind::ConnectionRefused && Instant::now() < deadline && is_locked(paths) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
+fn is_locked(paths: &Paths) -> bool {
+    // SAFETY: valid descriptor; closing the file gives the lock back.
+    std::fs::File::open(paths.lock()).is_ok_and(|f| unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0)
+}
+
 /// Says something to a running daemon. Gives up rather than hold up an agent;
 /// the daemon still acts on what it was told.
 pub fn tell(request: &Request, wait: Duration) -> Option<Response> {
-    let stream = UnixStream::connect(Paths::from_env().socket()).ok()?;
+    let stream = reach(&Paths::from_env()).ok()?;
     stream.set_read_timeout(Some(wait)).ok()?;
     stream.set_write_timeout(Some(wait)).ok()?;
     exchange(stream, request).ok()
@@ -67,7 +87,7 @@ pub fn tell(request: &Request, wait: Duration) -> Option<Response> {
 
 fn connect(paths: &Paths) -> Result<UnixStream> {
     let socket = paths.socket();
-    match UnixStream::connect(&socket) {
+    match reach(paths) {
         Ok(s) => return Ok(s),
         Err(e) if e.kind() == ErrorKind::PermissionDenied => return Err(Error::Sandboxed),
         Err(_) => {}
@@ -96,6 +116,10 @@ fn connect(paths: &Paths) -> Result<UnixStream> {
 pub fn ask(request: &Request) -> Result<Response> {
     let paths = Paths::from_env();
     let one_folder = daemon::folder(request).is_some_and(|path| path != VOLUME);
+    // Only the main filesystem is indexed. Others are read each time.
+    if daemon::folder(request).is_some_and(|path| sys::is_elsewhere(Path::new(path))) {
+        return daemon::answer_unindexed(request);
+    }
     if one_folder && !paths.index().exists() && UnixStream::connect(paths.socket()).is_err() {
         let answer = daemon::answer_unindexed(request)?;
         start(&paths)?;
@@ -103,13 +127,19 @@ pub fn ask(request: &Request) -> Result<Response> {
     }
     let progress = std::io::stderr().is_terminal();
     let mut shown = false;
+    let mut cut_off = !cfg!(target_os = "linux");
     loop {
         let stream = match connect(&paths) {
             Err(Error::Sandboxed) if one_folder => return daemon::answer_unindexed(request),
             Err(Error::Sandboxed) => return daemon::answer_saved(&paths, request),
             other => other?,
         };
-        match exchange(stream, request)? {
+        let answer = match exchange(stream, request) {
+            // A new version took over just then, and knows the answer too.
+            Err(_) if !std::mem::replace(&mut cut_off, true) => continue,
+            other => other?,
+        };
+        match answer {
             Response::Busy { phase, files, dirs } => {
                 if phase == Phase::Scanning && one_folder {
                     return daemon::answer_unindexed(request);
@@ -136,6 +166,7 @@ pub fn ask(request: &Request) -> Result<Response> {
     }
 }
 
+#[cfg(target_os = "macos")]
 /// Asks a question that something else can answer too, so it does not wait for
 /// a scan. Starts the daemon if needed, so that it can answer the next one.
 pub fn ask_now(request: &Request) -> Option<Response> {
@@ -150,9 +181,27 @@ pub fn ask_now(request: &Request) -> Option<Response> {
     }
 }
 
+/// Has a running daemon continue as this version of dsk.
+pub fn restart() -> Result<()> {
+    let paths = Paths::from_env();
+    let Ok(stream) = reach(&paths) else {
+        println!("not running");
+        return Ok(());
+    };
+    let exe = std::env::current_exe().context("finding the dsk binary")?;
+    let request = Request::Restart { exe: exe.to_string_lossy().into_owned() };
+    if !matches!(exchange(stream, &request), Ok(Response::Ok)) {
+        // macOS, or a version that can't do that yet.
+        stop()?;
+        start(&paths)?;
+    }
+    println!("restarted");
+    Ok(())
+}
+
 pub fn stop() -> Result<()> {
     let paths = Paths::from_env();
-    let Ok(stream) = UnixStream::connect(paths.socket()) else {
+    let Ok(stream) = reach(&paths) else {
         println!("not running");
         return Ok(());
     };

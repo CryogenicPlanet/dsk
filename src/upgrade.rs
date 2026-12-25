@@ -10,10 +10,14 @@ const INSTALLER: &str = include_str!("../site/install.sh");
 const RELEASES: &str = "https://github.com/CryogenicPlanet/dsk/releases";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
-/// `1.2.3`, so that 0.10.0 comes after 0.9.0.
-pub fn version(text: &str) -> Option<[u32; 3]> {
-    let parts: Vec<u32> = text.split('.').map(|n| n.parse().ok()).collect::<Option<_>>()?;
-    parts.try_into().ok()
+/// `1.2.3` or `1.2.3-beta.4`, so that 0.10.0 comes after 0.9.0, and after its own betas.
+pub fn version(text: &str) -> Option<([u32; 3], u32)> {
+    let (numbers, beta) = match text.split_once("-beta.") {
+        Some((numbers, beta)) => (numbers, beta.parse().ok()?),
+        None => (text, u32::MAX),
+    };
+    let parts: Vec<u32> = numbers.split('.').map(|n| n.parse().ok()).collect::<Option<_>>()?;
+    Some((parts.try_into().ok()?, beta))
 }
 
 /// The version in the address GitHub sends `releases/latest` on to.
@@ -37,7 +41,12 @@ fn latest() -> Result<String> {
 pub fn run(check: bool) -> Result<()> {
     let latest = latest()?;
     if version(&latest) <= version(CURRENT) {
-        println!("{} dsk {CURRENT} is the latest version", good("✓"));
+        if CURRENT.contains('-') {
+            println!("dsk {CURRENT} is a pre-release, and the full release isn't out yet. Newer pre-releases, if any:");
+            println!("{}", dim(RELEASES));
+        } else {
+            println!("{} dsk {CURRENT} is the latest version", good("✓"));
+        }
         return Ok(());
     }
     if check {
@@ -52,7 +61,7 @@ pub fn run(check: bool) -> Result<()> {
     let dir = dir.ok_or_else(|| Error::Usage(format!("{} isn't named dsk, so it can't be replaced", real.display())))?;
 
     println!("Upgrading dsk {CURRENT} to {latest}…");
-    let out = Command::new("/bin/bash").args(["-c", INSTALLER]).env("DSK_INSTALL_DIR", dir).output().context("running the installer")?;
+    let out = Command::new("/bin/bash").args(["-c", INSTALLER, "dsk", &latest]).env("DSK_INSTALL_DIR", dir).output().context("running the installer")?;
     if !out.status.success() {
         return Err(Error::Usage(String::from_utf8_lossy(&out.stderr).trim().into()));
     }
@@ -64,7 +73,7 @@ pub fn run(check: bool) -> Result<()> {
     if !refreshed {
         println!("Your agents may still have the old hooks and skill. `dsk setup` updates them.");
     }
-    // The installer stopped the old one. Without an index, dsk was never used.
+    // The installer restarts one that runs. Without an index, dsk was never used.
     let paths = Paths::from_env();
     if paths.index().exists() { client::start_if_stopped(&paths) } else { Ok(()) }
 }

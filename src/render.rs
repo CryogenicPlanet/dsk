@@ -8,7 +8,6 @@ use crate::sys;
 use serde::Serialize;
 use std::io::IsTerminal;
 use std::path::Path;
-use std::process::Command;
 use std::sync::OnceLock;
 
 fn color(code: &str, text: &str) -> String {
@@ -279,14 +278,17 @@ pub fn status(s: &Status) {
     println!("{} files in {} folders, full scan {} ago", s.files, s.dirs, age(now - s.scanned_at));
     println!("daemon {} up {}, using {} of memory", s.pid, age(now - s.started_at), size(s.memory));
     println!("previous answer took {:.1} ms", s.last_answer_ms);
-    println!("{} folders macOS will not let dsk read", s.unreadable.len());
+    println!("{} folders {} will not let dsk read", s.unreadable.len(), sys::NAME);
+    if s.unwatched > 0 {
+        println!("{}", dim(&format!("{} folders could not be watched, so totals can be 10 minutes old. A higher fs.inotify.max_user_watches fixes that", s.unwatched)));
+    }
     if s.build != crate::build_time() {
         println!("the daemon runs an older build; `dsk stop` replaces it");
     }
     catching_up_note(s.catching_up);
 }
 
-fn expect<T>(response: Response, pick: impl FnOnce(Response) -> Option<T>) -> Result<T> {
+pub fn expect<T>(response: Response, pick: impl FnOnce(Response) -> Option<T>) -> Result<T> {
     pick(response).ok_or_else(|| Error::Daemon("answered a different question; run `dsk stop` and retry".into()))
 }
 
@@ -326,165 +328,12 @@ pub fn overview(json: bool) -> Result<()> {
     let purgeable = o.free_with_purgeable.and_then(|f| f.checked_sub(o.free)).filter(|p| *p > 100_000_000);
     let extra = purgeable.map_or(String::new(), |p| format!(" (+{} purgeable)", size(p)));
     println!("{} free{extra} of {}, {:.0}% used", bold(&size(o.free)), size(o.total), o.used as f64 / o.total as f64 * 100.0);
+    for (path, s) in sys::other_disks() {
+        println!("{}", dim(&format!("{path} is another disk: {} free of {}", size(s.free), size(s.total))));
+    }
     println!();
     grow(&o.day);
     println!();
     list(&o.top);
     Ok(())
-}
-
-#[derive(Serialize)]
-struct Why {
-    total: u64,
-    free: u64,
-    free_with_purgeable: Option<u64>,
-    volumes: Vec<(String, u64)>,
-    /// Container space in no mounted volume, such as Recovery.
-    unmounted: u64,
-    files_on_disk: u64,
-    files_du: u64,
-    files_logical: u64,
-    double_count_risk: u64,
-    hidden: u64,
-    deleted_but_open: Vec<OpenDeleted>,
-    snapshots: usize,
-    unreadable: Vec<String>,
-}
-
-#[derive(Serialize)]
-struct OpenDeleted {
-    command: String,
-    pid: String,
-    size: u64,
-    name: String,
-}
-
-/// Deleted files keep their space until every process closes them.
-fn deleted_but_open() -> Vec<OpenDeleted> {
-    let Ok(out) = Command::new("/usr/sbin/lsof").args(["-nP", "-w", "+L1", "-F", "pcfsin"]).output() else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let (mut pid, mut command) = (String::new(), String::new());
-    let mut size = 0;
-    let mut ino = String::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut found = Vec::new();
-    for line in text.lines().filter(|l| l.is_char_boundary(1) && !l.is_empty()) {
-        let (field, value) = line.split_at(1);
-        match field {
-            "p" => pid = value.into(),
-            "c" => command = value.into(),
-            "f" => (size, ino) = (0, String::new()),
-            "s" => size = value.parse().unwrap_or(0),
-            "i" => ino = value.into(),
-            "n" if size > 0 && seen.insert(ino.clone()) => {
-                found.push(OpenDeleted { command: command.clone(), pid: pid.clone(), size, name: value.into() });
-            }
-            _ => {}
-        }
-    }
-    found.sort_by_key(|f| std::cmp::Reverse(f.size));
-    found
-}
-
-fn snapshots(device: &str) -> usize {
-    Command::new("/usr/sbin/diskutil")
-        .args(["apfs", "listSnapshots", device])
-        .output()
-        .map_or(0, |o| String::from_utf8_lossy(&o.stdout).matches("Name:").count())
-}
-
-/// `/dev/disk3s1s1` -> `/dev/disk3s1`: a mounted snapshot is not a new volume.
-fn volume(device: &str) -> &str {
-    device.match_indices('s').nth(2).map_or(device, |(i, _)| &device[..i])
-}
-
-/// `/dev/disk3s1s1` -> `/dev/disk3`
-fn container(device: &str) -> &str {
-    let digits = device.strip_prefix("/dev/disk").map_or(0, |d| d.bytes().take_while(u8::is_ascii_digit).count());
-    &device[..(9 + digits).min(device.len())]
-}
-
-pub fn why(json: bool) -> Result<()> {
-    let mounts = sys::mounts();
-    let data = mounts
-        .iter()
-        .find(|m| m.path == VOLUME)
-        .map(|m| m.device.clone())
-        .ok_or_else(|| Error::Daemon("the data volume is not mounted".into()))?;
-    let (status, open, snapshots) = std::thread::scope(|s| {
-        let open = s.spawn(deleted_but_open);
-        let snaps = s.spawn(|| snapshots(&data));
-        (client::ask(&Request::Status), open.join().unwrap_or_default(), snaps.join().unwrap_or(0))
-    });
-    let status = expect(status?, |r| match r {
-        Response::Status(s) => Some(s),
-        _ => None,
-    })?;
-    let space = sys::space(Path::new(VOLUME)).context("reading free space")?;
-    let mut seen = std::collections::HashSet::new();
-    let mut volumes: Vec<(String, u64)> = mounts
-        .iter()
-        .filter(|m| container(&m.device) == container(&data) && seen.insert(volume(&m.device).to_string()))
-        .filter_map(|m| Some((m.path.clone(), sys::volume_used(Path::new(&m.path))?)))
-        .collect();
-    volumes.sort_by_key(|v| std::cmp::Reverse(v.1));
-    let data_used = volumes.iter().find(|v| v.0 == VOLUME).map_or(0, |v| v.1);
-    let w = Why {
-        total: space.total,
-        free: space.free,
-        free_with_purgeable: sys::free_with_purgeable(Path::new(VOLUME)),
-        unmounted: (space.total - space.free).saturating_sub(volumes.iter().map(|v| v.1).sum()),
-        volumes,
-        files_on_disk: status.on_disk,
-        files_du: status.du,
-        files_logical: status.logical,
-        double_count_risk: status.overlap,
-        hidden: data_used.saturating_sub(status.on_disk),
-        deleted_but_open: open,
-        snapshots,
-        unreadable: status.unreadable,
-    };
-    if json {
-        println!("{}", serde_json::to_string(&w)?);
-        return Ok(());
-    }
-    print_why(&w, data_used);
-    Ok(())
-}
-
-fn print_why(w: &Why, data_used: u64) {
-    let line = |bytes: u64, text: &str| println!("{:>9}  {text}", size(bytes));
-    println!("{}", bold("The disk"));
-    line(w.total, "total");
-    line(w.free, "free");
-    if let Some(p) = w.free_with_purgeable.and_then(|f| f.checked_sub(w.free)).filter(|p| *p > 0) {
-        line(p, "more that macOS would purge on demand (Finder counts this as free)");
-    }
-    for (path, used) in &w.volumes {
-        line(*used, &if path == sys::SWAP { format!("{path}  (swap)") } else { path.clone() });
-    }
-    line(w.unmounted, "unmounted volumes, such as Recovery");
-    if w.volumes.iter().any(|(path, used)| path == sys::SWAP && *used > 2_000_000_000) {
-        println!("{}", dim("swap is memory that macOS moved to disk. A restart clears it, and quitting apps may shrink it."));
-        println!("{}", dim("Don't delete the swap files: they are in use."));
-    }
-    println!("\n{}", bold("Your files, four ways"));
-    line(w.files_logical, "what files claim (counts holes in sparse files)");
-    line(w.files_du, "what du adds up (counts every clone in full)");
-    line(w.files_on_disk, "actually on disk, each block once");
-    line(data_used, "what APFS says the volume uses");
-    if w.double_count_risk > 0 {
-        println!("{}", dim(&format!("up to {} may still be counted twice: edited clones that share some blocks", size(w.double_count_risk))));
-    }
-    println!("\n{}", bold(&format!("{} is in no file dsk can see", size(w.hidden))));
-    let open: u64 = w.deleted_but_open.iter().map(|o| o.size).sum();
-    line(open, "deleted files still held open (quit the app to free it)");
-    for o in w.deleted_but_open.iter().take(5).filter(|o| o.size > 50_000_000) {
-        println!("{}", dim(&format!("           {} {} ({}) {}", size(o.size), o.command, o.pid, nice(&o.name))));
-    }
-    println!("{:>9}  snapshots on the data volume", w.snapshots);
-    println!("{:>9}  folders only root or macOS can read", w.unreadable.len());
-    println!("{}", dim("           the rest is APFS metadata, extended attributes and those folders"));
 }

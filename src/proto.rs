@@ -18,6 +18,8 @@ pub enum Request {
     /// What `du` prints for these folders, down to a depth.
     Du { paths: Vec<String>, depth: usize },
     Rescan,
+    /// Continue as this program, which may be a newer version. Only on Linux.
+    Restart { exe: String },
     Stop,
     /// What one agent session added, by id or the start of it.
     Session { id: String },
@@ -150,6 +152,9 @@ pub struct Status {
     pub logical: u64,
     pub overlap: u64,
     pub unreadable: Vec<String>,
+    /// Folders that a system limit keeps from being watched.
+    #[serde(default)]
+    pub unwatched: u64,
     pub last_answer_ms: f64,
 }
 

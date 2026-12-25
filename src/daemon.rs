@@ -23,7 +23,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const VOLUME: &str = "/System/Volumes/Data";
+#[cfg(target_os = "linux")]
+mod resume;
+
+pub use crate::sys::VOLUME;
 
 const SETTLE: Duration = Duration::from_secs(1);
 const SAVE_EVERY: Duration = Duration::from_secs(6 * 3600);
@@ -69,7 +72,7 @@ impl Paths {
     pub fn from_env() -> Paths {
         let dir = std::env::var_os("DSK_HOME").map(PathBuf::from).unwrap_or_else(|| {
             let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-            home.join("Library/Application Support/dsk")
+            home.join(sys::STATE)
         });
         Paths { dir }
     }
@@ -122,6 +125,9 @@ struct Live {
     last_question: Instant,
     /// Whether every change from before the daemon started has been read.
     replayed: bool,
+    /// What the index will be known to hold once all events until now were read.
+    #[cfg(target_os = "linux")]
+    next_checkpoint: Option<(Instant, crate::index::Checkpoint)>,
 }
 
 struct Engine {
@@ -141,6 +147,10 @@ struct Engine {
     progress: Mutex<Arc<Progress>>,
     loading: AtomicBool,
     stop: AtomicBool,
+    /// The program to continue as once stopped.
+    successor: Mutex<Option<PathBuf>>,
+    /// Whether the watches are those of the program that ran before.
+    inherited: bool,
     rescan: AtomicBool,
     last_answer_us: AtomicU64,
     next_marker: AtomicU64,
@@ -225,7 +235,11 @@ pub fn run() -> Result<()> {
     let paths = Paths::from_env();
     let volume = std::env::var("DSK_VOLUME").unwrap_or_else(|_| VOLUME.into()).into_bytes();
     std::fs::create_dir_all(&paths.dir).context("creating the state directory")?;
-    let guard = File::create(paths.lock()).context("opening the lock file")?;
+    #[cfg(target_os = "linux")]
+    let (inherited, guard) = resume::inherit().unzip();
+    #[cfg(not(target_os = "linux"))]
+    let (inherited, guard) = (None::<Arc<Inbox>>, None::<File>);
+    let guard = guard.map_or_else(|| File::create(paths.lock()), Ok).context("opening the lock file")?;
     // SAFETY: valid descriptor; the lock lives as long as `guard`.
     if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(Error::Daemon("another dsk daemon is already running".into()));
@@ -253,7 +267,22 @@ pub fn run() -> Result<()> {
         eprintln!("ignoring the saved sessions: {e}");
         Ledger::default()
     });
-    let engine = Arc::new(Engine::new(paths, volume, dev, ledger)?);
+    let mut engine = Engine::new(paths, volume, dev, ledger)?;
+    if let Some(inbox) = inherited {
+        (engine.inbox, engine.inherited) = (inbox, true);
+    }
+    let engine = Arc::new(engine);
+    // Started before this thread steps back, so that what it starts doesn't.
+    #[cfg(target_os = "linux")]
+    let (hand_over, successor) = {
+        let (send, receive) = std::sync::mpsc::channel::<(PathBuf, File)>();
+        let engine = Arc::clone(&engine);
+        let thread = std::thread::spawn(move || match receive.recv() {
+            Ok((exe, guard)) => engine.hand_over(exe, &guard, |live| engine.save_live(live, events::journal_id(engine.dev))),
+            Err(_) => Ok(()),
+        });
+        (send, thread)
+    };
     let server = Arc::clone(&engine);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -262,6 +291,14 @@ pub fn run() -> Result<()> {
         }
     });
     let result = engine.keep_current();
+    #[cfg(target_os = "linux")]
+    if let Some(exe) = lock(&engine.successor).take() {
+        let lock_file = guard.try_clone().context("keeping the lock")?;
+        let _ = hand_over.send((exe, lock_file));
+        if let Ok(Err(e)) = successor.join() {
+            eprintln!("{e}");
+        }
+    }
     // Only our own socket: we still hold the lock.
     let _ = std::fs::remove_file(&socket);
     drop(guard);
@@ -287,6 +324,12 @@ fn serve(engine: &Engine, stream: UnixStream) {
     }
 }
 
+/// The part of a path below a folder, or `None` if it lies elsewhere.
+pub fn below<'a>(top: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
+    let rest = path.strip_prefix(top.strip_suffix(b"/").unwrap_or(top))?;
+    if rest.is_empty() { Some(rest) } else { rest.strip_prefix(b"/") }
+}
+
 fn show(rel: &[u8]) -> String {
     format!("/{}", String::from_utf8_lossy(rel))
 }
@@ -307,6 +350,8 @@ impl Engine {
             progress: Mutex::default(),
             loading: AtomicBool::new(true),
             stop: AtomicBool::new(false),
+            successor: Mutex::default(),
+            inherited: false,
             rescan: AtomicBool::new(false),
             last_answer_us: AtomicU64::new(0),
             next_marker: AtomicU64::new(1),
@@ -334,6 +379,10 @@ impl Engine {
             Some((index, id)) if Some(id) == journal => {
                 self.watch(index.event_id)?;
                 self.go_live(index);
+                #[cfg(target_os = "linux")]
+                if !self.inherited {
+                    self.resume();
+                }
                 sys::release_memory();
             }
             other => {
@@ -345,6 +394,7 @@ impl Engine {
         sys::run_in_background();
         let mut saved_at = Instant::now();
         let mut sessions_saved_at = Instant::now();
+        let mut all_read_at = Instant::now();
         while !self.stopping() {
             self.inbox.wait(SETTLE);
             std::thread::sleep(SETTLE / 2);
@@ -365,6 +415,11 @@ impl Engine {
                 self.save(journal);
                 continue;
             }
+            if events::reread_after(self.inbox.watches.missing()).is_some_and(|after| all_read_at.elapsed() >= after) {
+                self.inbox.watches.forget_missing();
+                self.inbox.mark_all(b"");
+                all_read_at = Instant::now();
+            }
             self.tick();
             if sessions_saved_at.elapsed() >= SAVE_SESSIONS_EVERY {
                 self.save_sessions();
@@ -375,12 +430,14 @@ impl Engine {
                 saved_at = Instant::now();
             }
         }
-        self.save(journal);
+        if lock(&self.successor).is_none() {
+            self.save(journal);
+        }
         Ok(())
     }
 
     fn watch(&self, since: u64) -> Result<()> {
-        let watcher = Watcher::start(self.dev, since, Arc::clone(&self.inbox))?;
+        let watcher = Watcher::start(&self.volume, self.dev, since, Arc::clone(&self.inbox))?;
         *lock(&self.watcher) = Some(watcher);
         Ok(())
     }
@@ -401,6 +458,8 @@ impl Engine {
             overtaken: FxHashSet::default(),
             last_question: now,
             replayed: false,
+            #[cfg(target_os = "linux")]
+            next_checkpoint: None,
         });
     }
 
@@ -415,7 +474,7 @@ impl Engine {
         let ino = sys::lstat(&self.volume).context("reading the volume")?.ino;
         let root = Root { path: self.volume.clone(), parent: NONE, name: Box::default(), ino, empty: false };
         let nothing = scan::MeasuredFiles::default();
-        let known = scan::Known { files: &nothing, refresh: true };
+        let known = scan::Known { files: &nothing, refresh: true, watches: Some(&self.inbox.watches) };
         let records = scan::tree(vec![root], self.dev, known, &progress);
         // Without this, a macOS that rejects the request would look like an empty disk.
         if let Some(code) = records.records.iter().find(|r| r.id == ROOT).and_then(|r| r.listing.error) {
@@ -442,7 +501,7 @@ impl Engine {
             return;
         }
         if let Ok(space) = sys::space(&self.volume_path()) {
-            live.index.history.sample(space.free, sys::volume_used(Path::new(sys::SWAP)), now);
+            live.index.history.sample(space.free, sys::swap_used(), now);
         }
     }
 
@@ -480,19 +539,27 @@ impl Engine {
     }
 
     fn save(&self, journal: Option<JournalId>) {
-        self.save_sessions();
         let _reading = lock(&self.reading);
-        let mut guard = lock(&self.live);
-        let (Some(live), Some(journal)) = (guard.as_mut(), journal) else { return };
+        if let Some(live) = lock(&self.live).as_mut()
+            && let Err(e) = self.save_live(live, journal)
+        {
+            eprintln!("{e}");
+        }
+    }
+
+    /// The caller holds `reading`.
+    fn save_live(&self, live: &mut Live, journal: Option<JournalId>) -> Result<()> {
+        self.save_sessions();
+        let Some(journal) = journal else { return Ok(()) };
+        #[cfg(target_os = "linux")]
+        self.note_waiting(live);
         live.index.history.prune(sys::now());
         if live.index.dead > live.index.len() / 10 && live.unread.count == 0 {
             live.index.compact();
             live.doubtful = Unread::default();
             live.crowded_read_at.clear();
         }
-        if let Err(e) = store::save(&mut live.index, journal, &self.paths.index()) {
-            eprintln!("{e}");
-        }
+        store::save(&mut live.index, journal, &self.paths.index())
     }
 
     /// Background upkeep, about once a second. Reads folders without holding
@@ -591,7 +658,7 @@ impl Engine {
                 let targets = self.targets(live, &batch);
                 (batch, old || doubtful, targets, Arc::clone(&live.index.measured))
             };
-            let known = scan::Known { files: &measured, refresh };
+            let known = scan::Known { files: &measured, refresh, watches: Some(&self.inbox.watches) };
             let listings = scan::list_many(&targets, self.dev, known);
             let (roots, mut again) = {
                 let mut guard = lock(&self.live);
@@ -640,6 +707,8 @@ impl Engine {
                 Lookup::Above(_) => 0,
             });
         }
+        #[cfg(target_os = "linux")]
+        self.move_checkpoint(live);
     }
 
     fn take_tick_dirs(&self, live: &mut Live, include_recheck: bool) -> (Vec<Box<[u8]>>, u64, bool) {
@@ -675,6 +744,7 @@ impl Engine {
                     let Some(live) = guard.as_mut() else { return };
                     let mut dirs = self.take_scope_dirs(live, scope, SCOPE_CHUNK);
                     if std::mem::take(&mut first) {
+                        dirs.extend(self.unwatched_in(scope, WORTH_CREDITING).unwrap_or_default());
                         dirs.extend(live.rechecks_in(scope));
                     }
                     let mut todo = self.start_reading(live, dirs, false);
@@ -694,6 +764,11 @@ impl Engine {
         }
     }
 
+    /// Folders no event would come for. `None` if there are more than `most`.
+    fn unwatched_in(&self, scope: &[u8], most: usize) -> Option<Vec<Box<[u8]>>> {
+        self.inbox.watches.missing_in(&self.volume, most, |path| touches(scope, path))
+    }
+
     /// Whether so much changed in a scope that reading it takes a while.
     fn much_changed(&self, live: &Live, scope: &[u8]) -> bool {
         let changed = self.inbox.lock().dirs.keys().filter(|path| touches(scope, path)).take(FEW + 1).count();
@@ -709,13 +784,16 @@ impl Engine {
         trace("  poll", t);
         let mut dirs = self.take_scope_dirs(live, scope, 2 * FEW);
         dirs.extend(live.take_in_flight(scope));
+        let unwatched = self.unwatched_in(scope, WORTH_WAITING_FOR);
+        let all_watched = unwatched.is_some();
+        dirs.extend(unwatched.unwrap_or_default());
         if !whole {
             dirs.extend(live.rechecks_in(scope));
         }
         let t = Instant::now();
         let mut todo = self.resolve(live, dirs, whole);
         let unread = live.unread_in(scope, WORTH_WAITING_FOR);
-        let complete = unread.is_some() && !self.much_changed(live, scope);
+        let complete = all_watched && unread.is_some() && !self.much_changed(live, scope);
         todo.extend(unread.unwrap_or_default());
         let n = todo.len();
         // Every folder is re-read at most twice, so this always ends.
@@ -727,7 +805,7 @@ impl Engine {
             live.overtaken.extend(&batch);
             let targets = self.targets(live, &batch);
             let measured = Arc::clone(&live.index.measured);
-            let known = scan::Known { files: &measured, refresh: false };
+            let known = scan::Known { files: &measured, refresh: false, watches: Some(&self.inbox.watches) };
             let listings = scan::list_many(&targets, self.dev, known);
             let (roots, mut again) = self.apply(live, batch.into_iter().zip(targets).zip(listings).collect());
             if !roots.is_empty() {
@@ -881,7 +959,7 @@ impl Engine {
             .collect();
         folders
             .iter()
-            .filter_map(|f| f.strip_prefix(&self.volume[..]).or(Some(f)))
+            .map(|f| below(&self.volume, f).unwrap_or(f))
             .map(|f| f.strip_prefix(b"/").unwrap_or(f))
             .filter_map(|f| match live.index.lookup(f, |_| None) {
                 Lookup::Found(id) => Some(id),
@@ -897,6 +975,15 @@ impl Engine {
                 self.inbox.wake();
                 return Ok(Response::Ok);
             }
+            #[cfg(target_os = "linux")]
+            Request::Restart { exe } => {
+                *lock(&self.successor) = Some(exe.into());
+                self.stop.store(true, Relaxed);
+                self.inbox.wake();
+                return Ok(Response::Ok);
+            }
+            #[cfg(not(target_os = "linux"))]
+            Request::Restart { .. } => return Err(Error::Daemon("this system needs a new process for that".into())),
             Request::Rescan => {
                 self.rescan.store(true, Relaxed);
                 self.inbox.wake();
@@ -973,7 +1060,7 @@ impl Engine {
             Request::Grow { path, seconds, limit } => Response::Grow(self.grow(live, &path, seconds, limit, catching_up)?),
             Request::Files { path, limit } => Response::Files(self.files(live, &path, limit)?),
             Request::Session { .. } | Request::Agents => about_sessions(&lock(&self.ledger), &request)?,
-            Request::Rescan | Request::Stop | Request::Seen { .. } | Request::Begin { .. } | Request::End { .. } | Request::Idle { .. } => Response::Ok,
+            Request::Rescan | Request::Restart { .. } | Request::Stop | Request::Seen { .. } | Request::Begin { .. } | Request::End { .. } | Request::Idle { .. } => Response::Ok,
         })
     }
 
@@ -1057,7 +1144,7 @@ impl Engine {
         }
         std::fs::create_dir_all(&dir).context("creating the marker directory")?;
         let real = sys::real_path(&dir).context("resolving the marker directory")?;
-        if let Some(rel) = real.strip_prefix(&self.volume[..]).and_then(|r| r.strip_prefix(b"/")) {
+        if let Some(rel) = below(&self.volume, &real) {
             self.inbox.lock().markers = rel.into();
         }
         Ok(())
@@ -1065,15 +1152,11 @@ impl Engine {
 
     /// Path relative to the volume, from an absolute firmlink-free one.
     fn relative<'a>(&self, path: &'a str) -> Result<&'a [u8]> {
-        path.as_bytes()
-            .strip_prefix(&self.volume[..])
-            .filter(|rest| rest.is_empty() || rest.starts_with(b"/"))
-            .map(|rest| rest.strip_prefix(b"/").unwrap_or(rest))
-            .ok_or_else(|| Error::NotIndexed(path.into()))
+        below(&self.volume, path.as_bytes()).ok_or_else(|| Error::NotIndexed(path.into()))
     }
 
     fn relative_bytes<'a>(&self, path: &'a [u8]) -> &'a [u8] {
-        path.strip_prefix(&self.volume[..]).and_then(|p| p.strip_prefix(b"/")).unwrap_or(path)
+        below(&self.volume, path).unwrap_or(path)
     }
 
     fn find(&self, live: &Live, path: &str) -> Result<NodeId> {
@@ -1105,6 +1188,7 @@ impl Engine {
             logical: root(|a| &a.logical),
             overlap: index.accounts.as_ref().map_or(0, |a| a.overlap),
             unreadable,
+            unwatched: self.inbox.watches.missing(),
             last_answer_ms: self.last_answer_us.load(Relaxed) as f64 / 1000.0,
         }
     }
@@ -1154,7 +1238,7 @@ impl Engine {
         let free_now = sys::space(&self.volume_path()).ok().map(|s| s.free as i64);
         let free_then = history.free_at(since).map(|(_, free)| free as i64);
         let disk_change = free_then.zip(free_now).map(|(then, now)| then - now);
-        let swap = sys::volume_used(Path::new(sys::SWAP));
+        let swap = sys::swap_used();
         let swap_change = history.swap_at(since).zip(swap).map(|(then, now)| now as i64 - then as i64);
         let swap_from = history.swap.first().map(|(at, _)| *at);
         Ok(Grow { path: show(base), net, changes, since, until, recorded_from, disk_change, swap, swap_change, swap_from, catching_up })
@@ -1452,13 +1536,13 @@ pub fn answer_unindexed(request: &Request) -> Result<Response> {
     let st = sys::lstat(path.as_bytes()).context(path)?;
     let root = Root { path: path.into(), parent: NONE, name: Box::default(), ino: st.ino, empty: false };
     let nothing = scan::MeasuredFiles::default();
-    let known = scan::Known { files: &nothing, refresh: true };
+    let known = scan::Known { files: &nothing, refresh: true, watches: None };
     let records = scan::tree(vec![root], st.dev, known, &Progress::default());
     if let Some(code) = records.records.iter().find(|r| r.id == ROOT).and_then(|r| r.listing.error) {
         return Err(std::io::Error::from_raw_os_error(code)).context(path);
     }
     let mut index = Index::from_scan(records, 0, sys::now());
-    let prefix = path.strip_prefix(VOLUME).unwrap_or(path);
+    let prefix = sys::as_shown(path).trim_end_matches('/');
     if let Request::Heavy { limit, .. } = request {
         return Ok(Response::Heavy(heavy(&index, prefix, ROOT, *limit)));
     }
@@ -1513,7 +1597,7 @@ impl Live {
             }
             let added = self.unread.count - before;
             if added > FEW {
-                eprintln!("macOS dropped events below /{}, so {added} folders will be read again", String::from_utf8_lossy(path));
+                eprintln!("reading {added} folders below /{} again, in case they changed unnoticed", String::from_utf8_lossy(path));
             }
         }
         // The folder itself also in case it is new.
@@ -1626,7 +1710,7 @@ mod dropped_events {
             let engine = Engine::new(Paths { dir: dir.join("home") }, volume.clone(), stat.dev, Ledger::default()).unwrap();
             let root = Root { path: volume, parent: NONE, name: Box::default(), ino: stat.ino, empty: false };
             let nothing = scan::MeasuredFiles::default();
-            let known = scan::Known { files: &nothing, refresh: true };
+            let known = scan::Known { files: &nothing, refresh: true, watches: None };
             engine.go_live(Index::from_scan(scan::tree(vec![root], stat.dev, known, &Progress::default()), 7, 1000));
             engine.inbox.lock().history_done = true;
             Fixture(dir, engine)

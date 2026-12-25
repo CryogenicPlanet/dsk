@@ -1,7 +1,8 @@
 //! Reads directories: one at a time (`list`) or whole trees in parallel (`tree`).
 
+use crate::events::Watches;
 use crate::index::{Big, NodeId, Own, Shared};
-use crate::sys::{self, Buffer, Entry, Kind};
+use crate::sys::{self, COPY, Buffer, Entry, Kind};
 use bytemuck::{Pod, Zeroable};
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
@@ -23,8 +24,6 @@ const SCALE_UP_BUSY: f64 = 0.65;
 const SPIN_BUSY: f64 = 0.72;
 const SPIN_CPU_RATIO: f64 = 2.2;
 
-/// Below this, a partly shared file is counted as if it were unshared.
-const PRIVATE_SIZE_MIN: u64 = 128 * 1024;
 /// Files at least this big are tracked individually.
 pub const BIG_FILE: u64 = 32 << 20;
 /// A file modified this recently may still be open and growing, which
@@ -61,6 +60,7 @@ pub struct Listing {
 pub struct Measured {
     pub ino: u64,
     pub alloc: u64,
+    /// In bytes, or with `COPY` set, what it is a copy of.
     pub private: u64,
     pub mtime: i64,
     pub at: i64,
@@ -73,21 +73,35 @@ pub struct Known<'a> {
     pub files: &'a MeasuredFiles,
     /// Whether changed files may be measured again. Not while someone waits.
     pub refresh: bool,
+    /// Where folders are watched from before they are read, so that no change is
+    /// missed. `None` when nothing keeps the result current.
+    pub watches: Option<&'a Watches>,
 }
+
+/// Beside `COPY`: the file was there before the copies, so growth counts it.
+const FIRST: u64 = 1 << 62;
+/// When nobody can tell how many copies there are. Then deleting those that
+/// are known is not said to free anything.
+const UNKNOWN_COPIES: u32 = u32::MAX;
 
 const REFRESH_AFTER_SECS: i64 = 30 * 60;
 
 impl Known<'_> {
     fn private(&self, path: &[u8], ino: u64, mtime: i64, alloc: u64, now: i64) -> Measured {
         match self.files.get(&ino) {
-            Some(m) if m.alloc == alloc && m.mtime == mtime => *m,
+            Some(m) if m.alloc == alloc && m.mtime == mtime && !(sys::COPIES_GO_UNNOTICED && self.refresh && now - m.at >= REFRESH_AFTER_SECS) => *m,
             // Until measured again: whatever a file gained is its own.
             Some(m) if !self.refresh || now - m.at < REFRESH_AFTER_SECS => {
-                let private = (m.private + alloc.saturating_sub(m.alloc)).min(alloc);
+                let before = if m.private & COPY == 0 { m.private } else { 0 };
+                let private = (before + alloc.saturating_sub(m.alloc)).min(alloc);
                 Measured { alloc, private, mtime, ..*m }
             }
-            _ => {
-                let private = sys::private_size(path).unwrap_or(alloc).min(alloc);
+            before => {
+                let first = before.is_some_and(|m| m.mtime == mtime && (m.private & COPY == 0 && m.private > 0 || m.private & FIRST != 0));
+                let private = match sys::private_size(path).unwrap_or(alloc) {
+                    copy if copy & COPY != 0 => copy | if first { FIRST } else { 0 },
+                    bytes => bytes.min(alloc),
+                };
                 Measured { ino, alloc, private, mtime, at: now }
             }
         }
@@ -135,7 +149,7 @@ pub fn list(path: &[u8], ino: u64, dev: i32, known: Known<'_>, buf: &mut Buffer)
                 if refcnt <= 1 || clone_id == e.ino {
                     own.fresh += alloc / u64::from(nlink.max(1));
                 }
-            } else if may_share && alloc >= PRIVATE_SIZE_MIN {
+            } else if may_share && alloc >= sys::PRIVATE_SIZE_MIN {
                 partly_shared.push((e.name.into(), e.ino, e.mtime, alloc));
             } else {
                 own.exclusive += alloc;
@@ -147,19 +161,39 @@ pub fn list(path: &[u8], ino: u64, dev: i32, known: Known<'_>, buf: &mut Buffer)
         }
     };
 
-    let mut result = sys::read_dir(path, dev, buf, &mut visit);
-    if result.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::ENAMETOOLONG)) {
-        // Deep node_modules exceed PATH_MAX; the inode path never does.
-        result = sys::read_dir(format!("/.vol/{dev}/{ino}").as_bytes(), dev, buf, &mut visit);
+    if let Some(watches) = known.watches {
+        watches.add(path);
     }
+    let mut result = sys::read_dir(path, dev, buf, &mut visit);
+    if result.as_ref().is_err_and(|e| e.raw_os_error() == Some(libc::ENAMETOOLONG))
+        && let Some(short) = sys::short_path(dev, ino)
+    {
+        result = sys::read_dir(&short, dev, buf, &mut visit);
+    }
+    let itself = *result.as_ref().unwrap_or(&0);
+    out.own.alloc += itself;
+    out.own.exclusive += itself;
+    out.own.fresh += itself;
     out.error = result.err().map(|e| e.raw_os_error().unwrap_or(libc::EIO));
 
     for (name, e_ino, mtime, alloc) in partly_shared {
         let m = known.private(&join(path, &name), e_ino, mtime, alloc, now);
+        out.measured.push(m);
+        if m.private & COPY != 0 {
+            out.shared.push(Shared {
+                clone: m.private & !FIRST,
+                ino: e_ino,
+                dir: 0,
+                sectors: (alloc / 512).min(u64::from(u32::MAX)) as u32,
+                nlink: 1,
+                refcnt: UNKNOWN_COPIES,
+            });
+            out.own.fresh += if m.private & FIRST != 0 { alloc } else { 0 };
+            continue;
+        }
         out.own.exclusive += m.private;
         out.own.fresh += m.private;
         out.own.overlap += alloc - m.private;
-        out.measured.push(m);
     }
     out
 }
@@ -210,7 +244,7 @@ impl PartialOrd for MinInoJob {
 }
 impl Ord for MinInoJob {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.0.ino.cmp(&self.0.ino)
+        sys::disk_order(other.0.ino).cmp(&sys::disk_order(self.0.ino))
     }
 }
 
@@ -365,7 +399,7 @@ fn work(queue: &Queue, worker_id: usize, next: &AtomicU32, dev: i32, known: Know
         let mut children = std::mem::take(&mut listing.children);
         // Visit siblings in ascending inode order (LIFO pop) for APFS B-tree locality.
         if children.len() > 1 {
-            children.sort_unstable_by(|a, b| b.ino.cmp(&a.ino));
+            children.sort_unstable_by_key(|c| std::cmp::Reverse(sys::disk_order(c.ino)));
         }
         for child in children {
             local.push(Job {

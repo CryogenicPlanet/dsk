@@ -2,7 +2,7 @@
 
 use crate::error::{Context, Error, Result};
 use crate::history::History;
-use crate::index::{Big, Index, NodeId, SharedOwn};
+use crate::index::{Checkpoint, Big, Index, NodeId, SharedOwn};
 use crate::ledger::Ledger;
 use crate::scan::Measured;
 use bytemuck::{Pod, Zeroable};
@@ -136,7 +136,14 @@ fn write(index: &Index, journal: JournalId, out: &mut impl Write) -> std::io::Re
     w.pods(&flat(&index.history.free))?;
     w.num(END)?;
     // After the end, where versions of dsk from before swap was kept stop reading.
-    w.pods(&flat(&index.history.swap))
+    w.pods(&flat(&index.history.swap))?;
+    if let Some(c) = &index.checkpoint {
+        w.num(c.at as u64)?;
+        w.pods(&c.volumes.iter().flat_map(|(ino, generation)| [*ino, *generation]).collect::<Vec<u64>>())?;
+        w.num(c.waiting.len() as u64)?;
+        c.waiting.iter().try_for_each(|path| w.pods(path))?;
+    }
+    Ok(())
 }
 
 fn flat(samples: &[(i64, u64)]) -> Vec<u64> {
@@ -213,7 +220,15 @@ fn read(mut input: impl Read) -> std::io::Result<(Index, JournalId)> {
     let mut rest = Vec::new();
     r.0.read_to_end(&mut rest)?;
     if !rest.is_empty() {
-        index.history.swap = samples(&Reader(&rest[..]).pods()?);
+        let mut r = Reader(&rest[..]);
+        index.history.swap = samples(&r.pods()?);
+        if !r.0.is_empty() {
+            index.checkpoint = Some(Checkpoint {
+                at: r.num()? as i64,
+                volumes: r.pods::<u64>()?.chunks_exact(2).map(|c| (c[0], c[1])).collect(),
+                waiting: (0..r.num()?).map(|_| r.pods::<u8>().map(Into::into)).collect::<std::io::Result<_>>()?,
+            });
+        }
     }
     Ok((index, journal))
 }

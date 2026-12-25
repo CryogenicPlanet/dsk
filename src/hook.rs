@@ -339,10 +339,11 @@ fn is_too_broad(dir: &Path, home: &Path) -> bool {
     let depth = dir.components().count() - 1;
     let below = |top: &str| dir.starts_with(top);
     // `/private/var/folders/ab/xyz/T` is one user's temporary folder.
-    let in_temp = below("/private/var/folders") && depth > 6 && dir.iter().nth(6).is_some_and(|n| n == "T");
-    depth <= 2 && !is_project(&dir)
+    let in_temp = below("/private/var/folders") && depth > 6 && dir.iter().nth(6).is_some_and(|n| n == "T")
+        || cfg!(target_os = "linux") && (below("/tmp") && depth > 1 || below("/var/tmp") && depth > 2);
+    depth <= 2 && !is_project(&dir) && !in_temp
         || depth <= 1
-        || (["/System", "/Library", "/Applications", "/private/var", "/private/etc", "/usr", "/opt"].into_iter().any(below) && !in_temp)
+        || (["/System", "/Library", "/Applications", "/private/var", "/private/etc", "/usr", "/opt", "/etc", "/var", "/root", "/boot", "/srv"].into_iter().any(below) && !in_temp)
         || (!is_project(&dir) && holds_projects(&dir))
 }
 
@@ -373,13 +374,13 @@ const TOOL_FOLDERS: [(&[&str], &[&str]); 15] = [
     (&["cargo", "rustup"], &[".cargo", ".rustup"]),
     (&["pnpm", "pnpx"], &["Library/pnpm", "Library/Caches/pnpm", ".local/share/pnpm"]),
     (&["npm", "npx"], &[".npm"]),
-    (&["yarn"], &["Library/Caches/Yarn", ".yarn"]),
+    (&["yarn"], &["Library/Caches/Yarn", ".cache/yarn", ".yarn"]),
     (&["bun", "bunx"], &[".bun"]),
     (&["uv", "uvx"], &[".cache/uv", ".local/share/uv"]),
-    (&["pip", "pip3"], &["Library/Caches/pip"]),
-    (&["brew"], &["/opt/homebrew", "Library/Caches/Homebrew"]),
-    (&["go"], &["go", "Library/Caches/go-build"]),
-    (&["playwright"], &["Library/Caches/ms-playwright"]),
+    (&["pip", "pip3"], &["Library/Caches/pip", ".cache/pip"]),
+    (&["brew"], &["/opt/homebrew", "/home/linuxbrew", "Library/Caches/Homebrew"]),
+    (&["go"], &["go", "Library/Caches/go-build", ".cache/go-build"]),
+    (&["playwright"], &["Library/Caches/ms-playwright", ".cache/ms-playwright"]),
     (&["xcodebuild", "swift"], &["Library/Developer", "Library/Caches/org.swift.swiftpm"]),
     (&["docker"], &["Library/Containers/com.docker.docker", ".orbstack", ".colima"]),
     (&["gradle", "gradlew", "mvn"], &[".gradle", ".m2"]),

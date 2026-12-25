@@ -30,9 +30,10 @@ impl Dir {
         f.write_all(&vec![0xA5; (mb * MB) as usize]).unwrap();
         f.sync_all().unwrap();
     }
+    /// On Linux, a plain copy.
     fn clone(&self, from: &str, to: &str) {
         fs::create_dir_all(self.0.join(to).parent().unwrap()).unwrap();
-        let ok = Command::new("/bin/cp").arg("-c").arg(self.0.join(from)).arg(self.0.join(to)).status().unwrap().success();
+        let ok = Command::new("/bin/cp").arg(if cfg!(target_os = "macos") { "-c" } else { "--reflink=never" }).arg(self.0.join(from)).arg(self.0.join(to)).status().unwrap().success();
         assert!(ok);
     }
     fn link(&self, from: &str, to: &str) {
@@ -44,7 +45,7 @@ impl Dir {
         let st = sys::lstat(bytes).unwrap();
         let root = Root { path: bytes.to_vec(), parent: NONE, name: Box::default(), ino: st.ino, empty: false };
         let nothing = scan::MeasuredFiles::default();
-        let known = scan::Known { files: &nothing, refresh: true };
+        let known = scan::Known { files: &nothing, refresh: true, watches: None };
         Index::from_scan(scan::tree(vec![root], st.dev, known, &Progress::default()), 7, 1000)
     }
     /// Re-reads one directory the way the daemon does.
@@ -91,8 +92,10 @@ fn sizes(index: &mut Index, rel: &str) -> (u64, u64, u64) {
 
 /// What the real `du` says about a folder, in MB.
 fn real_du(path: &Path) -> u64 {
-    let out = Command::new("/usr/bin/du").arg("-sm").arg(path).output().unwrap();
-    String::from_utf8(out.stdout).unwrap().split('\t').next().unwrap().trim().parse().unwrap()
+    let unit = if cfg!(target_os = "macos") { "-m" } else { "-B1" };
+    let out = Command::new("/usr/bin/du").args(["-s", unit]).arg(path).output().unwrap();
+    let amount: u64 = String::from_utf8(out.stdout).unwrap().split('\t').next().unwrap().trim().parse().unwrap();
+    if cfg!(target_os = "macos") { amount } else { amount / MB }
 }
 
 /// Every live directory's totals by path: order-independent, for comparing.
@@ -108,6 +111,7 @@ fn everything(index: &mut Index) -> Vec<(Vec<u8>, u64, u64, u64, u64)> {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn clones_are_counted_once_and_only_freed_together() {
     let d = Dir::new("clones");
     d.file("a/one/x", 8);
@@ -136,6 +140,7 @@ fn hardlinks_are_counted_once_and_only_freed_together() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn hardlinked_clones_free_only_when_every_link_and_clone_is_inside() {
     let d = Dir::new("both");
     d.file("in/x", 4);
@@ -147,6 +152,7 @@ fn hardlinked_clones_free_only_when_every_link_and_clone_is_inside() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn an_edited_clone_owns_only_the_changed_part() {
     use std::io::{Seek, SeekFrom};
     let d = Dir::new("edited");
@@ -196,6 +202,7 @@ fn incremental_updates_match_a_fresh_scan() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn growth_is_net_and_ignores_clones() {
     let d = Dir::new("growth");
     d.file("src/x", 6);
@@ -488,6 +495,7 @@ fn the_du_column_is_what_du_says() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn folders_with_spare_blocks_are_read_again() {
     use std::os::fd::AsRawFd;
     let d = Dir::new("spare");
@@ -497,7 +505,7 @@ fn folders_with_spare_blocks_are_read_again() {
     let hot = || {
         let dir = d.0.as_os_str().as_bytes();
         let nothing = scan::MeasuredFiles::default();
-        let known = scan::Known { files: &nothing, refresh: true };
+        let known = scan::Known { files: &nothing, refresh: true, watches: None };
         scan::list(dir, 0, sys::lstat(dir).unwrap().dev, known, &mut sys::buffer()).hot
     };
     written(1);
@@ -512,6 +520,7 @@ fn folders_with_spare_blocks_are_read_again() {
 }
 
 /// What `dsk --compatibility` prints, or `None` if it leaves it to `du`.
+#[cfg(target_os = "macos")]
 fn as_du(d: &Dir, args: &[&str]) -> Option<crate::compat::Output> {
     use crate::proto::{Request, Response};
     let args: Vec<_> = args.iter().map(Into::into).collect();
@@ -525,6 +534,7 @@ fn as_du(d: &Dir, args: &[&str]) -> Option<crate::compat::Output> {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn compatibility_mode_prints_what_du_prints() {
     use std::os::unix::fs::PermissionsExt;
     let d = Dir::new("compat");
@@ -574,6 +584,7 @@ fn compatibility_mode_prints_what_du_prints() {
 /// macOS reports no change in a file's folder when its twin elsewhere is
 /// deleted, so only the folder that did change is refreshed here.
 #[test]
+#[cfg(target_os = "macos")]
 fn counts_follow_when_a_twin_is_deleted_elsewhere() {
     let d = Dir::new("twins");
     d.file("a/x", 4);
@@ -611,6 +622,7 @@ fn growth_in_a_folder_that_was_deleted_again_cancels_out() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn pure_clone_that_gains_a_hardlink_stays_exact() {
     let d = Dir::new("clone-to-link");
     d.file("a/x", 4);
@@ -923,6 +935,8 @@ mod sessions {
         assert_eq!(version_in("https://github.com/x/dsk/releases"), None);
         assert_eq!(version_in("https://github.com/x/dsk/releases/tag/v1.0-beta"), None);
         assert!(version("0.10.0") > version("0.9.9"));
+        let in_order = ["0.3.2", "0.4.0-beta.1", "0.4.0-beta.10", "0.4.0", "0.4.1-beta.1"];
+        assert!(in_order.is_sorted_by(|a, b| version(a).is_some() && version(a) < version(b)));
         assert!(version(env!("CARGO_PKG_VERSION")).is_some());
     }
 
@@ -1084,10 +1098,10 @@ mod sessions {
         assert_eq!(writes("curl https://x.y/z -o $HOME/Downloads/z.iso"), [p("Downloads", Loose), p("Downloads/z.iso", Whole)]);
         assert_eq!(writes("git clone x ~/plain/new/deep; ls $X/y"), [p("plain/new", Whole)]);
         // Looking at a folder does not make what is in it yours.
-        for command in ["grep cargo Cargo.toml | wc", "ls -la ~/plain ~/Pictures", "du -sh /System/Volumes/Data / /private ~", "cd ~", "cd ~/link", "cd /private/tmp", "cat <<'E' > x\n~/plain/quoted/text\nE"] {
+        for command in ["grep cargo Cargo.toml | wc", "ls -la ~/plain ~/Pictures", if cfg!(target_os = "macos") { "du -sh /System/Volumes/Data / /private ~" } else { "du -sh /usr / /var ~" }, "cd ~", "cd ~/link", if cfg!(target_os = "macos") { "cd /private/tmp" } else { "cd /tmp" }, "cat <<'E' > x\n~/plain/quoted/text\nE"] {
             assert_eq!(writes(command), [], "{command}");
         }
-        assert_eq!(mentions("ls ~/plain ~/Pictures ~/pictures ~/link ~/code"), [p("plain", Whole), p("Pictures", Loose), p("Downloads", Loose), p("code", Loose)]);
+        assert_eq!(mentions(if cfg!(target_os = "macos") { "ls ~/plain ~/Pictures ~/pictures ~/link ~/code" } else { "ls ~/plain ~/Pictures ~/link ~/code" }), [p("plain", Whole), p("Pictures", Loose), p("Downloads", Loose), p("code", Loose)]);
         let project = |d: &str| crate::hook::project(&home.join(d), &home).map(|p| p.strip_prefix(&base).unwrap().trim_start_matches('/').to_string());
         assert_eq!(project("code/one"), Some("code/one".into()));
         for d in ["", "code", "Downloads", "link", "Pictures", ".cargo", "/", "/System/Volumes/Data", "/private", "/private/var/vm", "/Library", "/Users"] {
@@ -1267,7 +1281,7 @@ mod blame {
     const T: i64 = 1_797_826_230;
 
     fn iso(at: i64) -> String {
-        let out = Command::new("date").args(["-u", "-r", &at.to_string(), "+%Y-%m-%dT%H:%M:%S.123Z"]).output().unwrap();
+        let out = Command::new("date").args(if cfg!(target_os = "macos") { ["-u".into(), "-r".into(), at.to_string()] } else { ["-u".into(), "-d".into(), format!("@{at}")] }).args(["+%Y-%m-%dT%H:%M:%S.123Z"]).output().unwrap();
         String::from_utf8(out.stdout).unwrap().trim().into()
     }
 
@@ -1452,4 +1466,53 @@ mod blame {
         l.begin(&who, "1", vec![], false, 0);
         assert!(matches!(l.judge("w/target", 3600), Verdict::Likely(_)));
     }
+}
+
+/// Where files can share blocks, such as btrfs. Elsewhere this tests nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_that_shares_blocks_frees_nothing() {
+    let d = Dir::new("reflink");
+    d.file("a/x", 4);
+    fs::create_dir_all(d.0.join("b")).unwrap();
+    let copied = Command::new("cp").arg("--reflink=always").arg(d.0.join("a/x")).arg(d.0.join("b/x")).output().unwrap();
+    if !copied.status.success() {
+        return;
+    }
+    fs::File::open(d.0.join("b/x")).unwrap().sync_all().unwrap();
+    let mut index = d.scan();
+    assert_eq!(sizes(&mut index, "b"), (4, 4, 0));
+    assert_eq!(sizes(&mut index, ""), (8, 4, 0));
+    // Changed in part, it shares only the rest.
+    let mut copy = fs::OpenOptions::new().write(true).open(d.0.join("b/x")).unwrap();
+    copy.write_all(&vec![1; MB as usize]).unwrap();
+    copy.sync_all().unwrap();
+    let mut index = d.scan();
+    assert_eq!((sizes(&mut index, "b").2, index.accounts().overlap / MB), (1, 6));
+}
+
+#[test]
+fn a_checkpoint_is_saved_with_the_index() {
+    let d = Dir::new("checkpoint");
+    d.file("a/x", 1);
+    let mut index = d.scan();
+    let path = d.0.join("index");
+    let checkpoint = crate::index::Checkpoint { at: 5, volumes: vec![(256, 7), (9, 8)], waiting: vec![b"a/b"[..].into(), b"c"[..].into()] };
+    for wanted in [None, Some(checkpoint)] {
+        index.checkpoint = wanted.clone();
+        store::save(&mut index, [1; 16], &path).unwrap();
+        assert_eq!(store::load(&path).unwrap().unwrap().0.checkpoint, wanted);
+    }
+}
+
+/// Folders use space on ext4 and most others.
+#[cfg(target_os = "linux")]
+#[test]
+fn folders_count_like_du_counts_them() {
+    let d = Dir::new("folders");
+    (0..300).for_each(|i| fs::create_dir_all(d.0.join(format!("a/{i}/b"))).unwrap());
+    let out = Command::new("du").args(["-s", "-B1"]).arg(&d.0).output().unwrap();
+    let real: u64 = String::from_utf8(out.stdout).unwrap().split('\t').next().unwrap().parse().unwrap();
+    let mut index = d.scan();
+    assert_eq!(index.accounts().du[0], real);
 }

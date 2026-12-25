@@ -1,7 +1,11 @@
 mod account;
 mod alerts;
 mod blame;
+#[cfg(target_os = "linux")]
+mod btrfs;
 mod client;
+#[cfg_attr(target_os = "macos", path = "compat/macos.rs")]
+#[cfg_attr(target_os = "linux", path = "compat/linux.rs")]
 mod compat;
 mod daemon;
 mod error;
@@ -21,6 +25,7 @@ mod store;
 mod sys;
 mod transcripts;
 mod upgrade;
+mod why;
 #[cfg(test)]
 mod tests;
 
@@ -30,7 +35,7 @@ use proto::{Request, Response};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-/// Shows where this Mac's disk space went, and which AI agent used it
+/// Shows where this computer's disk space went, and which AI agent used it
 #[derive(Parser)]
 #[command(version, after_long_help = help::MAIN, args_conflicts_with_subcommands = false, subcommand_precedence_over_arg = true)]
 struct Cli {
@@ -137,6 +142,9 @@ enum Command {
         /// Refresh the hooks and the skill of agents already set up, without asking
         #[arg(long, conflicts_with_all = ["agents", "remove"])]
         update: bool,
+        /// Let btrfs tell what changed while dsk wasn't running. Asks for your password once; `--remove` undoes it
+        #[arg(long, conflicts_with_all = ["agents", "update"], hide = cfg!(not(target_os = "linux")))]
+        btrfs_helper: bool,
     },
     /// Install the latest version of dsk
     #[command(after_long_help = help::UPGRADE)]
@@ -159,6 +167,8 @@ enum Command {
     Status,
     /// Throw the index away and scan again
     Rescan,
+    /// Restart the background process, if it runs, as this version of dsk
+    Restart,
     /// Stop the background process (the next command restarts it)
     Stop,
     /// Run the background process in the foreground
@@ -229,6 +239,11 @@ fn set_alerts(every: Option<u64>, below: Option<alerts::Level>, off: bool, reset
 }
 
 fn main() -> std::process::ExitCode {
+    // Before anything else: this copy may do more than its user.
+    #[cfg(target_os = "linux")]
+    if btrfs::is_helper() {
+        return btrfs::serve();
+    }
     build_time();
     // Before clap, which would take du's options for its own.
     let mut args = std::env::args_os().skip(1);
@@ -272,7 +287,12 @@ fn run(cli: Cli) -> Result<()> {
     let response = match (cli.command, &cli.path) {
         (Some(Command::Daemon), _) => return daemon::run(),
         (Some(Command::Stop), _) => return client::stop(),
+        (Some(Command::Restart), _) => return client::restart(),
         (Some(Command::Hook { agent }), _) => return hook::run(agent),
+        #[cfg(target_os = "linux")]
+        (Some(Command::Setup { btrfs_helper: true, remove, .. }), _) => return btrfs::set_up(!remove),
+        #[cfg(not(target_os = "linux"))]
+        (Some(Command::Setup { btrfs_helper: true, .. }), _) => return Err(error::Error::Usage("only Linux has btrfs".into())),
         (Some(Command::Setup { update: true, .. }), _) => return setup::update(),
         (Some(Command::Setup { agents, remove, .. }), _) => return setup::run(&agents, !remove),
         (Some(Command::Upgrade { check }), _) => return upgrade::run(check),
@@ -291,7 +311,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             return Ok(());
         }
-        (Some(Command::Why), _) => return render::why(cli.json),
+        (Some(Command::Why), _) => return why::run(cli.json),
         (None, None) if cli.tree.is_none() => return render::overview(cli.json),
         (None, None) => look(Path::new("/"), 20, false),
         (None, Some(path)) => look(path, 20, false),

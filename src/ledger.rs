@@ -205,6 +205,16 @@ fn is_background_noise(path: &str) -> bool {
     if ["Library", "System", "private/var/db", "private/var/log", "private/var/vm", ".Spotlight-V100"].iter().any(|p| within(p, path)) {
         return true;
     }
+    if cfg!(target_os = "linux") {
+        // Browsers and the desktop write to the rest of ~/.cache.
+        let cache = path.strip_prefix("home/").and_then(|p| p.split_once('/')).and_then(|(_, p)| p.strip_prefix(".cache/"));
+        let own = |name: &str| TOOLS.iter().chain(&["yarn", "huggingface"]).any(|t| *t == name);
+        if ["var/log", "var/cache", "var/lib/systemd"].iter().any(|p| within(p, path))
+            || cache.is_some_and(|rest| !own(rest.split('/').next().unwrap_or_default()))
+        {
+            return true;
+        }
+    }
     let Some(library) = path.strip_prefix("Users/").and_then(|p| p.split_once('/')).and_then(|(_, p)| p.strip_prefix("Library/")) else {
         return false;
     };

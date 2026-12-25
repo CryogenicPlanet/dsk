@@ -1,6 +1,6 @@
 # dsk
 
-`dsk` shows where your Mac's disk space went, and which AI agent used it.
+`dsk` shows where your disk space went, and which AI agent used it. It runs on macOS and [Linux](#on-linux).
 
 **[Over 4,000x faster than `du`](#full-benchmark)**, tested on 9.4M files.
 
@@ -32,19 +32,22 @@ dsk setup    # optional: asks which agents to track, and teaches them dsk
 That's it! `dsk` keeps up with your disk in the background from here on. When there's a new version, `dsk upgrade`
 installs it.
 
+The same command works on macOS and Linux, and picks the right version for your computer. `dsk` for Linux is a pre-release
+for now, so `dsk upgrade` doesn't find newer ones until the full release: run the install command again instead.
+
 Codex asks you to approve new hooks. Open `codex` in a terminal, run `/hooks`, and approve the ones from `dsk`.
 
 <details>
 <summary>What gets installed, and building it yourself</summary>
 
-The [install script](site/install.sh) puts one binary in `~/.local/bin`, for Apple Silicon and Intel. It needs no
-`sudo`. To build `dsk` yourself, you need [Rust](https://rustup.rs):
+The [install script](site/install.sh) puts one binary in `~/.local/bin`, for macOS or Linux, on x86-64 or ARM64.
+It needs no `sudo`. Add a version to install that one: `… | bash -s v0.3.2`. To build `dsk` yourself, you need [Rust](https://rustup.rs):
 
 ```sh
 cargo install --git https://github.com/CryogenicPlanet/dsk
 ```
 
-`dsk` has been tested on macOS 26 on Apple Silicon.
+`dsk` has been tested on macOS 26 on Apple Silicon, and on [Linux](#on-linux).
 
 </details>
 
@@ -245,23 +248,37 @@ about 250 MB of memory for 9 million files.
 
 </details>
 
-## Why is there no Linux version?
+## On Linux
 
-We looked into it, and it isn't planned. `dsk` leans on three things that macOS gives every program:
+`dsk` works on Linux too. It has been tested on x86-64 with ext4 and Btrfs, and briefly on ARM64 in a container. The commands and
+hooks are the same, with these differences:
 
-| What `dsk` needs                              | macOS             | Linux                                                      |
-| --------------------------------------------- | ----------------- | ---------------------------------------------------------- |
-| Hearing about changes anywhere on the disk    | FSEvents          | `fanotify`, but only as root. `inotify` needs a watch on every folder. |
-| Knowing what changed while it wasn't running  | FSEvents journal  | Nothing, so it would read the whole disk after every restart. |
-| Knowing which files share space, and how much | APFS clone IDs    | Nothing to know on ext4. On Btrfs and XFS, it means comparing every file's extents. |
+|                                      | macOS                                | Linux                                                     |
+| ------------------------------------ | ------------------------------------ | --------------------------------------------------------- |
+| What it covers                       | The data volume                      | The filesystem of `/`, and the one your home folder is on |
+| Hearing about changes                | FSEvents                             | inotify, with a watch on every folder                     |
+| After a restart                      | Replays the changes it missed        | Checks every folder, then reads them in the background    |
+| Copies that share space              | Knows them all                       | On Btrfs and XFS, for files of 16 KB and up               |
+| `--compatibility`                    | Answers from the index               | Runs the real `du`                                        |
 
-Working out which agent used the space would mostly carry over, but the scanner and everything that keeps the index
-current would have to be written again. On ext4, copies don't share space either, so `du` is already right and only
-slow. A Linux version would really be a different tool.
+- **Restarts:** Linux keeps no record of what changed while `dsk` wasn't running. New, deleted, and renamed files are
+  found within seconds. Files edited in place are found in the background, and until then `dsk` says that it's
+  still catching up. `dsk upgrade` avoids all of this, because the new version takes over where the old one was.
+- **On Btrfs**, `dsk setup` offers a helper that makes restarts exact within seconds. Btrfs knows what changed, but
+  only tells root. Setup uses `sudo` to install a copy of `dsk` in `/usr/local/libexec` that can ask Btrfs that one
+  question and does nothing else. `dsk setup --btrfs-helper` adds it without the other questions.
+- **Other filesystems**, such as `/tmp` in memory or a second drive, are read each time you ask about them.
+- **Compressed files** count at their full size, as they do in `du`. Btrfs doesn't tell programs the real one.
+- **A new hard link** to a file can take up to 6 hours to show in FREES, or until you run `dsk rescan`. So can a copy
+  that shares space with it.
+- **Folders over the watch limit** are read again when you ask about them. If `dsk status` mentions that, raise
+  `fs.inotify.max_user_watches`.
+
+The index is in `~/.local/state/dsk`.
 
 ## Limits
 
-- `dsk` covers your Mac's data volume, not external drives.
+- On a Mac, `dsk` covers the data volume, not external drives.
 - When a clone is edited, macOS doesn't say which files its remaining shared blocks belong to. `dsk` counts those
   blocks in ON DISK and leaves them out of FREES. `dsk why` shows how many there are.
 - If that clone's twin is deleted later, macOS reports nothing, so FREES can be a few percent off until you run
@@ -275,7 +292,7 @@ slow. A Linux version would really be a different tool.
 dsk setup --remove
 dsk stop
 rm ~/.local/bin/dsk
-rm -r ~/Library/Application\ Support/dsk
+rm -r ~/Library/Application\ Support/dsk    # on Linux: ~/.local/state/dsk
 ```
 
 ## Development
@@ -291,7 +308,7 @@ DSK_TRACE=1 dsk daemon    # logs where each answer's time goes
 ## Full benchmark
 
 <details>
-<summary>Two whole disks, with 9.4 and 3.2 million files, and how much data dsk keeps</summary>
+<summary>Two whole disks, with 9.4 and 3.2 million files, Linux, and how much data dsk keeps</summary>
 
 **9.4 million files:** `PURGE=1 ./demo.sh` on an M4 Max with 48 GB of memory and macOS 26.7.1. Each command ran once,
 with macOS's file cache cleared before each one in the cold race.
@@ -310,6 +327,16 @@ without clearing the cache.
 | Cold: no index, straight from disk        |             80.0 s |   65.4 s |   **13.7 s** |        4.8x faster |
 | Warm: from the index                      |             78.9 s |   66.0 s |  **0.018 s** | about 3,600x faster |
 | Right after writing a file                |             79.1 s |   66.1 s |  **0.015 s** | about 4,500x faster |
+
+**On Linux:** an Intel i9-9900K with 16 threads and Linux 7.3, with `dsk` 0.4.0-beta.1 and `dust` 1.2.8. These are medians of
+1 to 5 runs, and of 20 for `dsk` with its index.
+
+| Folder                                            | `du -sh` | `dust -d 1` | `dsk --no-index` |         `dsk` |
+| ------------------------------------------------- | -------: | ----------: | ---------------: | ------------: |
+| 2.9 million files, Btrfs on an SSD                |   5.49 s |      8.60 s |           2.29 s |  **0.0118 s** |
+| The same, with nothing cached                     |   35.3 s |       8.6 s |            5.4 s |               |
+| 500,000 small test files, ext4 on a hard drive    |   0.50 s |      0.96 s |           0.13 s |  **0.0010 s** |
+| The same, with nothing cached                     |   41.6 s |      13.0 s |           12.9 s |               |
 
 The warm races show how `dsk` normally works: its background process keeps the index current, while `find` and `du` read
 the whole disk every time. So the bigger the disk, the bigger the gap.
