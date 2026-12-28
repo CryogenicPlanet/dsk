@@ -32,8 +32,7 @@ dsk setup    # optional: asks which agents to track, and teaches them dsk
 That's it! `dsk` keeps up with your disk in the background from here on. When there's a new version, `dsk upgrade`
 installs it.
 
-The same command works on macOS and Linux, and picks the right version for your computer. `dsk` for Linux is a pre-release
-for now, so `dsk upgrade` doesn't find newer ones until the full release: run the install command again instead.
+The same command works on macOS and [Linux](#on-linux), and picks the right version for your computer.
 
 Codex asks you to approve new hooks. Open `codex` in a terminal, run `/hooks`, and approve the ones from `dsk`.
 
