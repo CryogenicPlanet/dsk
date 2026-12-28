@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://dsk.clanking.cryo.wtf/sitemap.xml

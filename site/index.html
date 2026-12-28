@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>dsk: a fast disk usage analyzer for Mac and Linux</title>
+  <meta name="description" content="See what's using your disk, 4,000x faster than du after the first index. A command-line disk usage analyzer for Mac and Linux, built for agents.">
+  <meta name="theme-color" content="#ffffff">
+  <link rel="canonical" href="https://dsk.clanking.cryo.wtf/">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="dsk">
+  <meta property="og:url" content="https://dsk.clanking.cryo.wtf/">
+  <meta property="og:title" content="dsk: a 4,000x faster du, built for agents">
+  <meta property="og:description" content="See where your disk space went in milliseconds. For Mac and Linux, free and open source.">
+  <meta property="og:image" content="https://dsk.clanking.cryo.wtf/og.png?v=4">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="dsk: A 4,000x faster du, built for agents. Two grids of small squares, one for each group of files: du is still reading them, and dsk is done.">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="stylesheet" href="/styles.css">
+  <script type="application/ld+json">{"@context":"https://schema.org","@type":"SoftwareApplication","name":"dsk","url":"https://dsk.clanking.cryo.wtf/","description":"A command-line disk usage analyzer for macOS and Linux that keeps an index, counts APFS clones once, and tracks which AI agent used the space.","applicationCategory":"UtilitiesApplication","operatingSystem":"macOS, Linux","image":"https://dsk.clanking.cryo.wtf/og.png","license":"https://opensource.org/licenses/MIT","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"author":{"@type":"Person","@id":"https://cryo.wtf/#person","name":"Rahul Tarak","url":"https://cryo.wtf"},"sameAs":["https://github.com/CryogenicPlanet/dsk"]}</script>
+  <script async src="https://cryo.wtf/visits.js"></script>
+</head>
+<body>
+  <main>
+    <h1>dsk</h1>
+    <p>See where your disk space went. dsk is a disk usage analyzer for the Mac and Linux terminal, built for agents. After its first index, it's <strong>4,000x faster than du</strong>. It also counts copies once, and knows which AI agent filled the disk.</p>
+    <p class="install"><code id="cmd">curl -fsSL https://dsk.clanking.cryo.wtf/install | bash</code> <button type="button" id="copy">Copy</button></p>
+
+    <figure>
+      <div id="demo">
+        <div class="lane" aria-hidden="true"><p><span>$ du -sh</span><span id="du-clock"></span></p><svg id="du" viewBox="0 0 222 94"></svg></div>
+        <div class="lane" aria-hidden="true"><p><span>$ dsk</span><span id="dsk-clock"></span></p><svg id="dsk" viewBox="0 0 222 94"></svg></div>
+        <div class="caption"><p id="note" aria-hidden="true"></p><button type="button" id="pause">Pause</button></div>
+      </div>
+      <table>
+        <thead><tr><td></td><th scope="col">du</th><th scope="col">dsk</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">First index</th><td>193.2 s</td><td>41.2 s, only once</td></tr>
+          <tr><th scope="row">Every time after</th><td>192.0 s</td><td>0.045 s</td></tr>
+          <tr><th scope="row">Right after a file changes</th><td>188.3 s</td><td>0.027 s</td></tr>
+        </tbody>
+      </table>
+      <figcaption>A disk with 9.4 million files, on an M4 Max (<a href="https://github.com/CryogenicPlanet/dsk#full-benchmark">full benchmark</a>). The race runs 30 times faster than real life.</figcaption>
+    </figure>
+
+    <p>Some things about it:</p>
+    <ul>
+      <li>It's fast
+        <ul>
+          <li><code>du</code> reads every file each time you ask, one after another</li>
+          <li>dsk reads many at once, and only the first time. After that it keeps up in the background, and looks only at what changed</li>
+        </ul>
+      </li>
+      <li>It's right about copies
+        <ul>
+          <li>On APFS, Btrfs and XFS, copies of a file can share the same space, and <code>du</code> counts each one in full</li>
+          <li><code>du</code> says one <code>node_modules</code> folder is 9.8 GB. It uses 6.1 GB, and deleting it frees 410 MB, because pnpm's store holds the rest</li>
+        </ul>
+      </li>
+      <li>It knows which agent did it, and tells the agent</li>
+    </ul>
+
+    <h2 id="agents">Your agents clean up after themselves</h2>
+    <p>Agents fill disks with builds, worktrees and scratch files, then move on. <code>dsk setup</code> adds hooks to Claude Code, Codex, OpenCode, Cursor, GitHub Copilot CLI, Droid, Antigravity and Pi. When a session's commands add a lot of space, the agent gets a note:</p>
+    <pre><b>$ cargo build --release</b>
+
+dsk: this session's commands added about 2.1 GB of disk space since the last note, mostly 1.9 GB in "~/code/app/target". It now holds 6.4 GB, and 103 GB is free. Delete what you created and no longer need; `dsk session 5d1f0c2e` lists it.
+
+<b>$ cargo clean</b></pre>
+    <ul>
+      <li>A note comes about every 500 MB, and sooner when the disk is nearly full. <code>dsk alerts</code> changes that</li>
+      <li>The hooks take about 25 milliseconds per command, and never approve or block one</li>
+      <li><code>dsk agents</code> lists every session by the space it still holds, and <code>dsk blame</code> finds who made a folder, even before you ran <code>dsk setup</code></li>
+      <li>It all stays on your computer, and <code>dsk setup --remove</code> takes the hooks out again</li>
+    </ul>
+
+    <h2 id="questions">Questions</h2>
+    <h3>Is dsk an alternative to ncdu, dust or du?</h3>
+    <p>Yes, if you want an answer printed straight away. Those tools read the folder each time you run them. dsk answers from an index that it keeps current. If you'd rather browse folders and delete them in the same screen, use ncdu.</p>
+    <h3>Why does du show more than my Mac is using?</h3>
+    <p>APFS lets copies share blocks, and du counts each copy in full. On one disk, du added up 896 GB where only 793 GB was in use.</p>
+    <h3>Can it stand in for du in my scripts?</h3>
+    <p>On a Mac, yes. <code>dsk --compatibility</code> takes every option of macOS's du and prints the same numbers. When it can't answer exactly from the index, it runs the real du.</p>
+    <h3>How much memory does it use?</h3>
+    <p>About 220 MB for 9.4 million files, and about 40 MB for 3.2 million.</p>
+    <h3>Does it work on Linux?</h3>
+    <p>Yes, since version 0.4.0, with the same install command. On a Btrfs disk with 2.9 million files, du took 5.5 seconds and dsk took 0.012.</p>
+
+    <p class="end">Free and open source. The code and docs are on <a href="https://github.com/CryogenicPlanet/dsk">GitHub</a>. Made by <a href="https://cryo.wtf">Rahul Tarak</a>, who makes <a href="https://clanking.cryo.wtf">other tools</a> too.</p>
+  </main>
+  <script src="/demo.js"></script>
+</body>
+</html>

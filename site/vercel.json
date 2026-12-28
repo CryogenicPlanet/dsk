@@ -1,12 +1,5 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "redirects": [
-    {
-      "source": "/",
-      "destination": "https://github.com/CryogenicPlanet/dsk",
-      "permanent": false
-    }
-  ],
   "rewrites": [
     {
       "source": "/install",

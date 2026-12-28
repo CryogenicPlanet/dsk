@@ -1,0 +1,41 @@
+:root { --ink: #111; --soft: #666; --file: #d9d9d9; --link: #0000ee; --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body { max-width: 670px; margin: 70px auto; padding: 0 10px; background: #fff; color: var(--ink); font: 16px/1.5 system-ui, sans-serif; }
+h1 { margin: 0 0 16px; font-size: 24px; }
+h2 { margin: 40px 0 0; font-size: 20px; }
+h3 { margin: 20px 0 0; font-size: 16px; }
+h3 + p { margin-top: 2px; }
+a { color: var(--link); }
+a:visited { color: #551a8b; }
+ul { padding-left: 24px; }
+li { margin: 3px 0; }
+code { font: .9em var(--mono); }
+pre { margin: 20px 0; padding-left: 24px; font: 13px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+button { padding: 0; border: 0; background: none; color: var(--link); font: inherit; text-decoration: underline; cursor: pointer; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+.install code { overflow-wrap: anywhere; }
+.install button { margin-left: 8px; }
+.end { margin-top: 40px; }
+
+figure { margin: 40px 0; }
+figcaption { margin-top: 14px; color: var(--soft); font-size: 14px; }
+table { margin-top: 20px; border-spacing: 0; font-variant-numeric: tabular-nums; }
+th, td { padding: 2px 32px 2px 0; text-align: left; font-weight: 400; }
+thead th { font-weight: 700; }
+#demo { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 30px; font-variant-numeric: tabular-nums; }
+#demo p { margin: 0; }
+.lane { min-width: 0; }
+.lane p { display: flex; justify-content: space-between; font: 14px/1.5 var(--mono); }
+.lane svg { display: block; width: 100%; margin-top: 8px; }
+.caption { grid-column: 1 / 3; display: flex; justify-content: space-between; align-items: baseline; gap: 20px; }
+rect { fill: var(--file); }
+.read { fill: var(--ink); }
+.now { fill: var(--link); }
+@media (max-width: 560px) {
+  body { margin-top: 36px; padding: 0 16px; }
+  #demo { column-gap: 18px; }
+  .lane p { font-size: 13px; }
+  #note { min-height: 3em; }
+  th, td { padding-right: 18px; }
+}
